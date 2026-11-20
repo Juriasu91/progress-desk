@@ -113,7 +113,7 @@ test('inside Le Fluff the bar is handed over as a drawing, and the terminal draw
   expect(band().rows[0]!.alt).toContain('Done')
 })
 
-type SideRow = { svg?: string; width?: number; height?: number; alt?: string; text?: string; button?: { id: string; label: string } }
+type SideRow = { svg?: string; width?: number; height?: number; alt?: string; text?: string; button?: { id: string; label: string }; press?: string }
 type Handed = {
   order: number
   rows: { alt: string; buttons: { id: string; label: string }[] }[]
@@ -313,6 +313,148 @@ test('clicks from before a start are not answered again', async ($, on) => {
   press('agents')
   await clock.advance(500)
   expect(handed().panel).toBeDefined()
+})
+
+// Le Fluff writes the helper chats this chat opened into helpers.json, and notes the clicks in presses.
+// `set` gives the list Le Fluff writes; null takes the file away.
+function leFluffFiles(on: On) {
+  let helpers: unknown[] | null = null
+  const presses: { n: number; id: string }[] = []
+  on('fs.read', async (_, e) => {
+    const where = e.path.replace(/\\/g, '/')
+    if (where.endsWith('/presses/progress-desk.json')) return { value: JSON.stringify({ presses }) } as never
+    if (where === 'C:/bands/chat-1/helpers.json' && helpers) return { value: JSON.stringify({ helpers }) } as never
+    throw new Error('ENOENT')
+  })
+
+  return {
+    set: (list: unknown[] | null) => {
+      helpers = list
+    },
+    press: (id: string) => presses.push({ n: presses.length + 1, id }),
+  }
+}
+
+const helper = (more: Record<string, unknown> = {}) => ({
+  id: '2b1c9d7e-0000-4000-8000-000000000001',
+  name: 'Le Fluff: step 5 - sub 1',
+  ai: 'claude',
+  model: 'claude-sonnet-5-5',
+  label: 'Sonnet 5.5',
+  effort: 'high',
+  state: 'working',
+  task: 'Read AGENTS.md and fix the panel.',
+  started: Date.parse('2026-11-09T11:59:00Z'),
+  ...more,
+})
+
+test('inside Le Fluff the panel shows a card for each helper chat, whose click is for Le Fluff', async ($, on) => {
+  const handed = folder(on)
+  const files = leFluffFiles(on)
+  const opened: string[] = []
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' }, opened)
+  await $.tool.call({ tool: LIST, items } as never)
+  await clock.advance(1000)
+  // No helper chat: no panel, and the count of agents counts the subagents only.
+  expect(handed().panel).toBeUndefined()
+  expect(handed().rows[0]!.buttons[0]).toEqual({ id: 'agents', label: '×0' })
+
+  // The first helper chat opens the panel by itself, as the first subagent does. Its card stands
+  // under its own head, under the header, and a click on it is Le Fluff's own.
+  files.set([helper()])
+  await clock.advance(1000)
+  let side = handed().panel!
+  expect(side.rows.map(row => row.text ?? row.alt)).toEqual([
+    'Read the code: ≈$0.00, 0 tokens, 0:00',
+    'Helper chats · 1',
+    'Le Fluff: step 5 - sub 1: Sonnet 5.5 · high, Working',
+    'No subagents yet.',
+  ])
+  const card = side.rows[2]!
+  expect(card.press).toBe('lefluff-chat:2b1c9d7e-0000-4000-8000-000000000001')
+  expect(card.width).toBe(440)
+  expect(card.height).toBe(58)
+  expect(card.svg).toContain('>Le Fluff: step 5 - sub 1<')
+  expect(card.svg).toContain('Read AGENTS.md and fix the panel.')
+  expect(card.svg).toContain('class="live"')
+  expect(card.svg).toContain('class="c-other run"')
+  expect(card.svg).not.toContain('prefers-color-scheme: dark')
+  expect(handed().rows[0]!.buttons[0]).toEqual({ id: 'agents', label: '×0' })
+  expect(opened).toEqual([])
+
+  // Its AI waits: the crab stands still. A ChatGPT helper that stopped is a dim round mark.
+  const sub2 = { id: 'chat-2', name: 'Le Fluff: step 5 - sub 2', ai: 'chatgpt', model: 'gpt-6-astra', label: 'GPT-6 Astra', effort: null }
+  files.set([helper({ state: 'waiting' }), helper({ ...sub2, state: 'stopped', task: '' })])
+  await clock.advance(1000)
+  side = handed().panel!
+  expect(side.rows.slice(1, 4).map(row => row.text ?? row.alt)).toEqual([
+    'Helper chats · 2',
+    'Le Fluff: step 5 - sub 1: Sonnet 5.5 · high, Waits',
+    'Le Fluff: step 5 - sub 2: GPT-6 Astra, Stopped',
+  ])
+  expect(side.rows[2]!.svg).not.toContain('class="live"')
+  expect(side.rows[2]!.svg).not.toContain(' run"')
+  expect(side.rows[3]!.svg).toContain('fill="#10A37F" opacity="0.45"')
+  expect(side.rows[3]!.press).toBe('lefluff-chat:chat-2')
+
+  // The mod does not answer a click on a card itself: the panel stays as it is.
+  files.press('lefluff-chat:chat-2')
+  await clock.advance(500)
+  expect(handed().panel!.rows.length).toBe(side.rows.length)
+
+  // A helper that closed is gone, and with the last one the head goes too.
+  files.set([helper({ state: 'waiting' })])
+  await clock.advance(1000)
+  expect(handed().panel!.rows.filter(row => row.press).length).toBe(1)
+  files.set(null)
+  await clock.advance(1000)
+  expect(handed().panel!.rows.map(row => row.text ?? row.alt)).toEqual(['Read the code: ≈$0.00, 0 tokens, 0:00', 'No subagents yet.'])
+
+  // Closed by hand, it stays closed when a helper chat comes again.
+  await desk($)
+  files.set([helper()])
+  await clock.advance(1000)
+  expect(handed().panel).toBeUndefined()
+})
+
+test('with the panel set to never, a helper chat opens no panel; with /desk its card shows', { options: { autoOpen: 'never' } }, async ($, on) => {
+  const handed = folder(on)
+  const files = leFluffFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  files.set([helper()])
+  await clock.advance(1000)
+  expect(handed().panel).toBeUndefined()
+  await desk($)
+  expect(handed().panel!.rows[1]).toEqual({ text: 'Helper chats · 1' })
+})
+
+test('in a Le Fluff that does not draw buttons, a helper card is only a drawing; broken entries are left out', async ($, on) => {
+  const handed = folder(on)
+  const files = leFluffFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1' })
+  files.set([helper({ id: '../x' }), helper({ name: '  ' }), 'text', helper()])
+  await clock.advance(1000)
+  const side = handed().panel!
+  expect(side.rows.map(row => row.text ?? row.alt)).toEqual([
+    '≈$0.00, 0 tokens, 0:00',
+    'Helper chats · 1',
+    'Le Fluff: step 5 - sub 1: Sonnet 5.5 · high, Working',
+    'No subagents yet.',
+  ])
+  expect(side.rows[2]!.press).toBeUndefined()
+})
+
+test('outside Le Fluff no helper file is read, and the pane draws as before', async ($, on) => {
+  const read: string[] = []
+  on('fs.read', async (_, e) => {
+    read.push(e.path)
+    throw new Error('ENOENT')
+  })
+  on('ui.panes', async () => ({ value: [] }) as never)
+  const clock = await session($, on)
+  await clock.advance(3000)
+  await desk($)
+  expect(read).toEqual([])
 })
 
 test('a helper that calls the plan tool gets an answer instead of an error, and the bar stays as it is', async ($, on) => {

@@ -56,6 +56,11 @@ const STRINGS = {
     design: 'Design',
     tasks: 'Tasks',
     review: 'Review',
+    helpers: 'Helper chats',
+    helperChat: 'helper chat',
+    helperWorking: 'Working',
+    helperWaits: 'Waits',
+    helperStopped: 'Stopped',
     busy: 'running',
     ctx: 'ctx',
     tier: { light: 'light', medium: 'medium', careful: 'careful', heavy: 'heavy', fable: 'fable', other: 'other' },
@@ -87,6 +92,11 @@ const STRINGS = {
     design: 'Дизайн',
     tasks: 'Задачи',
     review: 'Ревью',
+    helpers: 'Чаты-помощники',
+    helperChat: 'чат-помощник',
+    helperWorking: 'Работает',
+    helperWaits: 'Ждёт',
+    helperStopped: 'Остановлен',
     busy: 'в работе',
     ctx: 'ctx',
     tier: { light: 'light', medium: 'medium', careful: 'careful', heavy: 'heavy', fable: 'fable', other: 'other' },
@@ -118,6 +128,11 @@ const STRINGS = {
     design: 'עיצוב',
     tasks: 'משימות',
     review: 'בדיקה',
+    helpers: 'צ׳אטים עוזרים',
+    helperChat: 'צ׳אט עוזר',
+    helperWorking: 'עובד',
+    helperWaits: 'ממתין',
+    helperStopped: 'נעצר',
     busy: 'בעבודה',
     ctx: 'הקשר',
     tier: { light: 'קל', medium: 'בינוני', careful: 'זהיר', heavy: 'כבד', fable: 'פייבל', other: 'אחר' },
@@ -826,6 +841,58 @@ ${statusMark(mx(W, W - 8), 16, 'planned', color)}
   )
 }
 
+// A helper chat that Le Fluff opened for this chat (see readHelpers): one card each, in the panel beside the chat.
+type HelperChat = {
+  id: string
+  name: string
+  ai: string
+  model: string
+  effort: string
+  state: 'working' | 'waiting' | 'stopped'
+  task: string
+}
+
+const CHATGPT = '#10A37F'
+
+// "Sonnet 5.5 · high", as Le Fluff names the model, else from its exact name; '' while neither is known.
+const helperModel = (h: HelperChat): string => (h.model ? (h.effort ? `${h.model} · ${effortWord(h.effort)}` : h.model) : '')
+
+const helperState = (h: HelperChat): string => {
+  const s = tr()
+  return h.state === 'working' ? s.helperWorking : h.state === 'waiting' ? s.helperWaits : s.helperStopped
+}
+
+const helperAlt = (h: HelperChat): string => [h.name, [helperModel(h), helperState(h)].filter(Boolean).join(', ')].join(': ')
+
+const helperSvg = (W: number, h: HelperChat): string => {
+  const s = tr()
+  const isWorking = h.state === 'working'
+  const textW = W - 42 - 22
+  const color = h.ai === 'chatgpt' ? CHATGPT : ACCENT
+  const meta = [helperModel(h), helperState(h)].filter(Boolean).join('  ·  ')
+  // A Claude helper is the plain crab, walking while its AI works; a ChatGPT helper is a round mark.
+  const icon =
+    h.ai === 'chatgpt'
+      ? `<circle cx="${mx(W, 16)}" cy="29" r="12" fill="${CHATGPT}" opacity="${h.state === 'stopped' ? 0.45 : 1}"/>`
+      : rowCrab(W, 0, 14, 'other', h.state === 'stopped', isWorking)
+  const mark =
+    h.state === 'working'
+      ? statusMark(mx(W, W - 8), 16, 'running', color)
+      : h.state === 'waiting'
+        ? `<circle cx="${mx(W, W - 8)}" cy="16" r="4.5" fill="none" stroke="${color}" stroke-width="1.6"/>`
+        : `<rect class="m" x="${mx(W, W - 12, 8)}" y="12" width="8" height="8" rx="1.5"/>`
+  return svg(
+    W,
+    58,
+    `${icon}
+<text class="t" ${startText(W, 42, 18)} font-family="${FONT}" font-size="13" font-weight="600">${xml(fitText(h.name, 13, textW))}</text>
+<text ${startText(W, 42, 34)} font-family="${FONT}" font-size="11"><tspan fill="${color}">${xml(s.helperChat)}</tspan><tspan class="s">  ${xml(meta)}</tspan></text>
+${h.task ? `<text class="s" ${startText(W, 42, 49)} font-family="${FONT}" font-size="11">${xml(fitText(h.task, 11, textW))}</text>` : ''}
+${mark}
+<line class="ln" x1="0" y1="57.5" x2="${W}" y2="57.5"/>`,
+  )
+}
+
 const compactSvg = (W: number, list: AgentRun[], planned: Planned[], t: ReturnType<typeof totals>): string => {
   const icons = [
     ...list.filter(a => a.status === 'running').map(a => ({ k: costumeOf(a.type), c: colorOf(tierOf(a.type)), s: 'running', dim: false })),
@@ -915,7 +982,8 @@ const SIDE_W = 440
 // So the panel stops at 120 rows, and the rows at its end are left out.
 const SIDE_ROWS = 120
 
-type SideRow = { svg: string; width: number; height: number; alt: string } | { text: string } | { button: LeFluffButton }
+// A drawing with `press` is a button itself in Le Fluff: the card of a helper chat, whose click Le Fluff answers.
+type SideRow = { svg: string; width: number; height: number; alt: string; press?: string } | { text: string } | { button: LeFluffButton }
 
 // Opens the panel in Le Fluff, or closes it. Each opening gets its own number, and Le Fluff shows
 // a panel again that was hidden there once the number changes.
@@ -960,6 +1028,11 @@ async function sideOf(
 
   if (p.isCompact) return side([drawing(compactSvg(SIDE_W, list, planned, t), 32, `${list.length} ${s.agentsCount}, ${summary}`)])
   const rows: SideRow[] = [drawing(headerSvg(SIDE_W, title, t), headerHeight(title), title ? `${title}: ${summary}` : summary)]
+  // A click on a helper's card brings that chat to the front in Le Fluff. Le Fluff hears it itself.
+  if (helpers.length > 0) rows.push({ text: `${s.helpers} · ${helpers.length}` })
+  for (const h of helpers) {
+    rows.push({ ...drawing(helperSvg(SIDE_W, h), 58, helperAlt(h)), ...(hasButtons ? { press: `lefluff-chat:${h.id}` } : {}) })
+  }
   if (list.length === 0 && planned.length === 0) rows.push({ text: s.empty })
   if (running.length > 0) rows.push({ text: `${s.running} · ${running.length}` })
   for (const a of running) rows.push(drawing(agentSvg(SIDE_W, a, at), 66, `${a.description}: ${modelName(a.model)}, ${s.isRunning}`))
@@ -988,6 +1061,57 @@ async function pressesOf($: EngineInterface): Promise<{ n: number; id: string }[
     // No click yet, or Le Fluff is writing it right now: the next look reads it.
     return []
   }
+}
+
+// Le Fluff writes the helper chats this chat opened into this file, whole, whenever one starts, closes,
+// or its AI starts or stops working: { helpers: [{ id, name, ai, model, label, effort, state, task }] }.
+// Outside Le Fluff, or in a Le Fluff that writes none, the list stays empty.
+const HELPERS = 'helpers.json'
+const MAX_HELPERS = 20
+let helpers: HelperChat[] = []
+
+const words = (v: unknown, max: number): string => clip(oneLine(v), max)
+
+const helperOf = (v: unknown): HelperChat | null => {
+  if (!v || typeof v !== 'object') return null
+  const h = v as Record<string, unknown>
+  if (typeof h.id !== 'string' || !/^[\w-]{1,64}$/.test(h.id)) return null
+  const name = words(h.name, 80)
+  if (!name) return null
+  const state = h.state === 'working' || h.state === 'waiting' ? h.state : 'stopped'
+  const exact = words(h.model, 80)
+  return {
+    id: h.id,
+    name,
+    ai: h.ai === 'chatgpt' ? 'chatgpt' : 'claude',
+    model: words(h.label, 60) || (exact ? modelName(exact) : ''),
+    effort: words(h.effort, 20),
+    state,
+    task: words(h.task, 200),
+  }
+}
+
+// True when the first helper chat appeared with this look.
+async function readHelpers($: EngineInterface): Promise<boolean> {
+  if (!leFluff) return false
+  let text: string
+  try {
+    text = await $.fs.read(`${leFluff}/${HELPERS}`)
+  } catch {
+    // No file: no helper chat.
+    helpers = []
+    return false
+  }
+  let saved: { helpers?: unknown }
+  try {
+    saved = JSON.parse(text) as { helpers?: unknown }
+  } catch {
+    // Le Fluff writes it whole, so this is rare: the list stays as it was until the next look.
+    return false
+  }
+  const had = helpers.length
+  helpers = Array.isArray(saved?.helpers) ? saved.helpers.slice(0, MAX_HELPERS).map(helperOf).filter((h): h is HelperChat => !!h) : []
+  return had === 0 && helpers.length > 0
 }
 
 async function readPresses($: EngineInterface): Promise<void> {
@@ -1114,10 +1238,16 @@ export const register: Register = (on, options) => {
       // process, such as after /clear, keeps one look going, not two.
       pressTimer?.cancel()
       pressTimer = hasButtons ? $.clock.every(500, () => void readPresses($)) : null
-      // The list, the agents and the width all change the drawing, so it is looked at once a second
-      // and written only when it changed.
-      $.clock.every(1000, () => void handOver($))
-      await handOver($)
+      // The list, the agents, the helper chats and the width all change the drawing, so it is looked at
+      // once a second and written only when it changed. The first helper chat opens the panel once, as
+      // the first subagent does.
+      helpers = []
+      const look = async () => {
+        if ((await readHelpers($)) && options.autoOpen !== 'never') await autoOpen($, 'any-agent')
+        await handOver($)
+      }
+      $.clock.every(1000, () => void look())
+      await look()
       // Takes down a row the terminal drew before this start had read where it runs.
       $.ui.invalidate('ui.render')
     }
