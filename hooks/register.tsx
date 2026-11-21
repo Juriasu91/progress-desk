@@ -63,6 +63,9 @@ const STRINGS = {
     helperStopped: 'Stopped',
     busy: 'running',
     ctx: 'ctx',
+    step: 'Step',
+    of: 'of',
+    allStepsDone: 'All steps done',
     tier: { light: 'light', medium: 'medium', careful: 'careful', heavy: 'heavy', fable: 'fable', other: 'other' },
     effort: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
   },
@@ -99,6 +102,9 @@ const STRINGS = {
     helperStopped: 'Остановлен',
     busy: 'в работе',
     ctx: 'ctx',
+    step: 'Шаг',
+    of: 'из',
+    allStepsDone: 'Все шаги выполнены',
     tier: { light: 'light', medium: 'medium', careful: 'careful', heavy: 'heavy', fable: 'fable', other: 'other' },
     effort: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
   },
@@ -135,6 +141,9 @@ const STRINGS = {
     helperStopped: 'נעצר',
     busy: 'בעבודה',
     ctx: 'הקשר',
+    step: 'שלב',
+    of: 'מתוך',
+    allStepsDone: 'כל השלבים הושלמו',
     tier: { light: 'קל', medium: 'בינוני', careful: 'זהיר', heavy: 'כבד', fable: 'פייבל', other: 'אחר' },
     effort: { low: 'נמוך', medium: 'בינוני', high: 'גבוה', xhigh: 'גבוה מאוד', max: 'מקסימלי' },
   },
@@ -841,6 +850,17 @@ ${statusMark(mx(W, W - 8), 16, 'planned', color)}
   )
 }
 
+// How far a helper chat is, as the progress-desk of that chat wrote it (see writeProgress) and Le Fluff handed on.
+type HelperProgress = {
+  steps: { done: number; total: number; at: number; now: string } | null
+  activity: string
+  contextPct: number
+  tokens: number
+  costUsd: number
+  started: number
+  updated: number
+}
+
 // A helper chat that Le Fluff opened for this chat (see readHelpers): one card each, in the panel beside the chat.
 type HelperChat = {
   id: string
@@ -850,6 +870,8 @@ type HelperChat = {
   effort: string
   state: 'working' | 'waiting' | 'stopped'
   task: string
+  // Only a Claude helper has a progress-desk of its own; without it the card has no progress.
+  progress: HelperProgress | null
 }
 
 const CHATGPT = '#10A37F'
@@ -862,9 +884,26 @@ const helperState = (h: HelperChat): string => {
   return h.state === 'working' ? s.helperWorking : h.state === 'waiting' ? s.helperWaits : s.helperStopped
 }
 
-const helperAlt = (h: HelperChat): string => [h.name, [helperModel(h), helperState(h)].filter(Boolean).join(', ')].join(': ')
+// "Step 2 of 5: Write the test", or "All steps done (5/5)"; '' without a list.
+const stepLine = (p: HelperProgress): string => {
+  const s = tr()
+  const steps = p.steps
+  if (!steps) return ''
+  if (steps.done >= steps.total) return `${s.allStepsDone} (${steps.total}/${steps.total})`
+  return `${s.step} ${steps.at} ${s.of} ${steps.total}${steps.now ? `: ${steps.now}` : ''}`
+}
 
-const helperSvg = (W: number, h: HelperChat): string => {
+const helperAlt = (h: HelperChat): string => {
+  const line = h.progress ? stepLine(h.progress) : ''
+  return [h.name, [helperModel(h), helperState(h), line].filter(Boolean).join(', ')].join(': ')
+}
+
+// A card is as tall as a subagent's, with a line more for what the helper does right now.
+const HELPER_H = 58
+const HELPER_PROGRESS_H = 78
+const helperHeight = (h: HelperChat): number => (h.progress ? HELPER_PROGRESS_H : HELPER_H)
+
+const helperSvg = (W: number, h: HelperChat, at: number): string => {
   const s = tr()
   const isWorking = h.state === 'working'
   const textW = W - 42 - 22
@@ -881,15 +920,39 @@ const helperSvg = (W: number, h: HelperChat): string => {
       : h.state === 'waiting'
         ? `<circle cx="${mx(W, W - 8)}" cy="16" r="4.5" fill="none" stroke="${color}" stroke-width="1.6"/>`
         : `<rect class="m" x="${mx(W, W - 12, 8)}" y="12" width="8" height="8" rx="1.5"/>`
-  return svg(
-    W,
-    58,
-    `${icon}
+  const head = `${icon}
 <text class="t" ${startText(W, 42, 18)} font-family="${FONT}" font-size="13" font-weight="600">${xml(fitText(h.name, 13, textW))}</text>
-<text ${startText(W, 42, 34)} font-family="${FONT}" font-size="11"><tspan fill="${color}">${xml(s.helperChat)}</tspan><tspan class="s">  ${xml(meta)}</tspan></text>
+<text ${startText(W, 42, 34)} font-family="${FONT}" font-size="11"><tspan fill="${color}">${xml(s.helperChat)}</tspan><tspan class="s">  ${xml(meta)}</tspan></text>`
+  const p = h.progress
+  if (!p) {
+    return svg(
+      W,
+      HELPER_H,
+      `${head}
 ${h.task ? `<text class="s" ${startText(W, 42, 49)} font-family="${FONT}" font-size="11">${xml(fitText(h.task, 11, textW))}</text>` : ''}
 ${mark}
-<line class="ln" x1="0" y1="57.5" x2="${W}" y2="57.5"/>`,
+<line class="ln" x1="0" y1="${HELPER_H - 0.5}" x2="${W}" y2="${HELPER_H - 0.5}"/>`,
+    )
+  }
+  // As a subagent's card: the step and the numbers on one line, what it does now under it, and the bar.
+  // While its AI waits or has stopped, the clock stands at the last news of the chat.
+  const stats = `${s.ctx} ${p.contextPct}% · ${fmtTokens(p.tokens)}  ≈${fmtCost(p.costUsd)}  ${fmtTime((isWorking ? at : p.updated) - p.started)}`
+  const step = stepLine(p)
+  const stepW = Math.max(0, textW - textWidth(stats, 11) - 12)
+  const first = step || h.task
+  // Without steps the bar falls back to the context, drawn grey.
+  const ratioDone = p.steps && p.steps.total > 0 ? Math.min(1, p.steps.done / p.steps.total) : null
+  const fillW = Math.round(textW * (ratioDone ?? p.contextPct / 100))
+  return svg(
+    W,
+    HELPER_PROGRESS_H,
+    `${head}
+${first && stepW > 30 ? `<text class="${step ? 't' : 's'}" ${startText(W, 42, 49)} font-family="${FONT}" font-size="11" font-variant-numeric="tabular-nums">${xml(fitText(first, 11, stepW))}</text>` : ''}
+<text class="s" ${endText(W, 42 + textW, 49, true)} font-family="${FONT}" font-size="11" font-variant-numeric="tabular-nums">${stats}</text>
+${isWorking && p.activity ? `<text class="s" ${startText(W, 42, 63)} font-family="${FONT}" font-size="11">${xml(fitText(p.activity, 11, textW))}</text>` : ''}
+<rect class="k" x="${mx(W, 42, textW)}" y="70" width="${textW}" height="4" rx="2"/><rect${ratioDone === null ? ' class="m"' : ''} x="${mx(W, 42, fillW)}" y="70" width="${fillW}" height="4" rx="2"${ratioDone === null ? '' : ` fill="${color}"`}/>
+${mark}
+<line class="ln" x1="0" y1="${HELPER_PROGRESS_H - 0.5}" x2="${W}" y2="${HELPER_PROGRESS_H - 0.5}"/>`,
   )
 }
 
@@ -1030,8 +1093,10 @@ async function sideOf(
   const rows: SideRow[] = [drawing(headerSvg(SIDE_W, title, t), headerHeight(title), title ? `${title}: ${summary}` : summary)]
   // A click on a helper's card brings that chat to the front in Le Fluff. Le Fluff hears it itself.
   if (helpers.length > 0) rows.push({ text: `${s.helpers} · ${helpers.length}` })
+  // The clock of a working helper runs on to now; the others stand at their last news.
+  const clockNow = helpers.some(h => h.progress && h.state === 'working') ? await $.clock.now() : 0
   for (const h of helpers) {
-    rows.push({ ...drawing(helperSvg(SIDE_W, h), 58, helperAlt(h)), ...(hasButtons ? { press: `lefluff-chat:${h.id}` } : {}) })
+    rows.push({ ...drawing(helperSvg(SIDE_W, h, clockNow), helperHeight(h), helperAlt(h)), ...(hasButtons ? { press: `lefluff-chat:${h.id}` } : {}) })
   }
   if (list.length === 0 && planned.length === 0) rows.push({ text: s.empty })
   if (running.length > 0) rows.push({ text: `${s.running} · ${running.length}` })
@@ -1064,13 +1129,37 @@ async function pressesOf($: EngineInterface): Promise<{ n: number; id: string }[
 }
 
 // Le Fluff writes the helper chats this chat opened into this file, whole, whenever one starts, closes,
-// or its AI starts or stops working: { helpers: [{ id, name, ai, model, label, effort, state, task }] }.
+// or its AI starts or stops working or its progress changes: { helpers: [{ id, name, ai, model, label, effort, state, task,
+// progress? }] }. `progress` is what that Claude helper's own progress-desk wrote into its progress.json (see writeProgress).
 // Outside Le Fluff, or in a Le Fluff that writes none, the list stays empty.
 const HELPERS = 'helpers.json'
 const MAX_HELPERS = 20
 let helpers: HelperChat[] = []
 
 const words = (v: unknown, max: number): string => clip(oneLine(v), max)
+
+// A number in range, else 0.
+const within = (v: unknown, max: number): number => (typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(0, v)) : 0)
+
+// The progress Le Fluff handed on for a Claude helper, or null when there is none or it is not one this card can show.
+const progressOfHelper = (v: unknown): HelperProgress | null => {
+  if (!v || typeof v !== 'object') return null
+  const p = v as Record<string, unknown>
+  const raw = p.steps && typeof p.steps === 'object' ? (p.steps as Record<string, unknown>) : null
+  const total = Math.round(within(raw?.total, MAX_TASKS))
+  const done = Math.min(total, Math.round(within(raw?.done, MAX_TASKS)))
+  const steps = raw && total > 0 ? { done, total, at: Math.max(1, Math.min(total, Math.round(within(raw.at, MAX_TASKS)) || done + 1)), now: words(raw.now, MAX_TITLE) } : null
+  const started = within(p.started, 8.64e15)
+  return {
+    steps,
+    activity: words(p.activity, 120),
+    contextPct: Math.round(within(p.contextPct, 100)),
+    tokens: Math.round(within(p.tokens, 1e12)),
+    costUsd: within(p.costUsd, 1e6),
+    started,
+    updated: Math.max(started, within(p.updated, 8.64e15)),
+  }
+}
 
 const helperOf = (v: unknown): HelperChat | null => {
   if (!v || typeof v !== 'object') return null
@@ -1080,14 +1169,54 @@ const helperOf = (v: unknown): HelperChat | null => {
   if (!name) return null
   const state = h.state === 'working' || h.state === 'waiting' ? h.state : 'stopped'
   const exact = words(h.model, 80)
+  const ai = h.ai === 'chatgpt' ? 'chatgpt' : 'claude'
   return {
     id: h.id,
     name,
-    ai: h.ai === 'chatgpt' ? 'chatgpt' : 'claude',
+    ai,
     model: words(h.label, 60) || (exact ? modelName(exact) : ''),
     effort: words(h.effort, 20),
     state,
     task: words(h.task, 200),
+    // A ChatGPT helper has no mod, so its card stays as it was.
+    progress: ai === 'claude' ? progressOfHelper(h.progress) : null,
+  }
+}
+
+// What this chat reports about itself, for the chat that opened it (if it is a helper): progress.json in its own band
+// folder, which Le Fluff reads and hands on in the opener's helpers.json. Only inside Le Fluff, and only when it changed.
+// { steps: { done, total, at, now } | null, activity, contextPct, tokens, costUsd, started, updated }:
+// `steps` is this chat's own to-do list (the bar), `at` the number of the step it is on, `activity` what it does now
+// (as a subagent's card says it), the numbers are as a subagent's, `started` is when this session began and `updated`
+// when the file last changed.
+const PROGRESS = 'progress.json'
+// What the main chat's own steps added up to. The same counts a subagent gets, from the same requests.
+const me = { started: 0, tokens: 0, costUsd: 0, contextTokens: 0, contextMax: 0, activity: '' }
+let progressHanded = ''
+
+async function writeProgress($: EngineInterface): Promise<void> {
+  if (!leFluff) return
+  const f = await read($, flow)
+  const list = await read($, plan)
+  const shown = list.findIndex(step => step.status === 'in_progress')
+  const next = shown >= 0 ? shown : list.findIndex(step => step.status === 'pending')
+  const body = {
+    steps: f ? { done: f.done, total: f.total, at: (next >= 0 ? next : list.length - 1) + 1, now: f.title } : null,
+    activity: me.activity,
+    contextPct: me.contextMax ? Math.min(100, Math.round((me.contextTokens / me.contextMax) * 100)) : 0,
+    tokens: Math.round(me.tokens),
+    // To the cent, so a small request does not write the file again.
+    costUsd: Math.round(me.costUsd * 100) / 100,
+    started: me.started,
+  }
+  const text = JSON.stringify(body)
+  if (text === progressHanded) return
+  progressHanded = text
+  try {
+    await $.fs.write(`${leFluff}/${PROGRESS}`, JSON.stringify({ ...body, updated: await $.clock.now() }))
+  } catch {
+    // Written again at the next look.
+    progressHanded = ''
   }
 }
 
@@ -1188,6 +1317,8 @@ export const register: Register = (on, options) => {
     leFluff = (await $.env.get('LEFLUFF_BAND').catch(() => undefined)) || undefined
     hasButtons = !!leFluff && (await $.env.get('LEFLUFF_BAND_BUTTONS').catch(() => undefined)) === '1'
     handed = ''
+    progressHanded = ''
+    Object.assign(me, { started: leFluff ? await $.clock.now() : 0, tokens: 0, costUsd: 0, contextTokens: 0, contextMax: 0, activity: '' })
     const started = await next(e)
     lang = await detectLang($, options.language)
     await $.tool.register({
@@ -1245,6 +1376,7 @@ export const register: Register = (on, options) => {
       const look = async () => {
         if ((await readHelpers($)) && options.autoOpen !== 'never') await autoOpen($, 'any-agent')
         await handOver($)
+        await writeProgress($)
       }
       $.clock.every(1000, () => void look())
       await look()
@@ -1290,6 +1422,8 @@ export const register: Register = (on, options) => {
       return { result: `Drawn: ${steps.filter(step => step.status === 'completed').length} of ${steps.length} steps done.` } as never
     }
     if (!LIST_TOOLS.has(tool)) {
+      // Inside Le Fluff the chat that opened this one shows what it does now, in the same words as for a subagent.
+      if (leFluff) me.activity = activity(tool, args)
       const passed = await next(e)
       turnCalls++
       if (isListSeen || isNudged || turnCalls < NUDGE_AFTER || !passed || typeof passed !== 'object' || 'deny' in passed) return passed
@@ -1349,6 +1483,14 @@ export const register: Register = (on, options) => {
     const result = yield* next(e)
     const agentId = e.agentId
     const usage = result.usage
+    // The main chat's own requests, for the card its opener draws (see writeProgress).
+    if (!agentId && usage && leFluff) {
+      const model = usage.model || e.model
+      me.contextTokens = (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0) + (usage.output_tokens || 0)
+      me.contextMax = windowOf(model)
+      me.tokens += me.contextTokens
+      me.costUsd += costOf(model, usage, true)
+    }
     if (!agentId || !usage) return result
 
     const model = usage.model || e.model
@@ -1410,6 +1552,9 @@ export const register: Register = (on, options) => {
         }),
       )
       await update($, now, () => at)
+    } else if (leFluff) {
+      // The main chat's answer is done: nothing is going on now.
+      me.activity = ''
     }
     return next(e)
   })

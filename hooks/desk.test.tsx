@@ -69,7 +69,8 @@ test('the desktop draws the bar as one drawing', async ($, on) => {
 test('inside Le Fluff the bar is handed over as a drawing, and the terminal draws none of its own', async ($, on) => {
   const written: { path: string; text: string }[] = []
   on('fs.write', async (_, e) => {
-    written.push({ path: e.path, text: e.text })
+    // The chat's own progress.json is not the band.
+    if (!e.path.replace(/\\/g, '/').endsWith('/progress.json')) written.push({ path: e.path, text: e.text })
 
     return { value: undefined } as never
   })
@@ -138,13 +139,28 @@ const desk = ($: Engine, args = '') => $.command.run({ command: 'desk', args } a
 // Collects what the mod writes into the folder Le Fluff names.
 function folder(on: On) {
   const written: string[] = []
+  const progress: string[] = []
   on('fs.write', async (_, e) => {
-    written.push(e.text)
+    // The chat's own progress.json (see the progress tests) is kept apart from the band.
+    ;(e.path.replace(/\\/g, '/').endsWith('/progress.json') ? progress : written).push(e.text)
 
     return { value: undefined } as never
   })
+  const handed = () => JSON.parse(written.at(-1)!) as Handed
+  handed.progress = () => JSON.parse(progress.at(-1)!) as Progress
+  handed.progressWrites = () => progress.length
 
-  return () => JSON.parse(written.at(-1)!) as Handed
+  return handed
+}
+
+type Progress = {
+  steps: { done: number; total: number; at: number; now: string } | null
+  activity: string
+  contextPct: number
+  tokens: number
+  costUsd: number
+  started: number
+  updated: number
 }
 
 test('inside Le Fluff /desk hands the Agents panel over as drawings, and opens no pane', async ($, on) => {
@@ -590,4 +606,165 @@ test("a subagent's own list stays off the bar, and the panel shows what it is do
   } as never)
   expect((await ui.find({ type: 'Text', text: /Reading main\.ts/ }))?.text).toContain('Reading main.ts')
   await ui.unmount()
+})
+
+// One model request of the main chat: Sonnet 5.5, 1,000 new tokens in, 500 out, 20,000 read from the cache.
+const request = ($: Engine, on: On) => {
+  on('turn.step', async function* () {
+    return {
+      turnId: 't1',
+      index: 0,
+      answer: '',
+      toolUses: [],
+      usage: { model: 'claude-sonnet-5-5', input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 20_000, cache_creation_input_tokens: 0 },
+    } as never
+  })
+
+  return async () => {
+    const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-sonnet-5-5', messageCount: 3 } as never)
+    for await (const chunk of stream) void chunk
+  }
+}
+
+test('inside Le Fluff the chat writes its own progress.json, and only when it changed', async ($, on) => {
+  const handed = folder(on)
+  const ask = request($, on)
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\helper-1' })
+
+  // Nothing yet: no steps, no activity, no numbers. The file says when this session began.
+  await clock.advance(1000)
+  const first = handed.progress()
+  expect(first).toMatchObject({ steps: null, activity: '', contextPct: 0, tokens: 0, costUsd: 0, started: Date.parse('2026-11-09T12:00:00Z') })
+
+  // A helper's own plan tool works: a helper is a main chat, only a subagent is turned away.
+  await $.tool.call({
+    tool: 'mcp__progress-desk__plan',
+    steps: [
+      { text: 'Read', status: 'completed' },
+      { text: 'Write the test', status: 'in_progress' },
+      { text: 'Ship', status: 'pending' },
+    ],
+  } as never)
+  await $.tool.call({ tool: 'Read', file_path: 'C:\\repo\\src\\WorkflowCanvas.tsx' } as never)
+  await ask()
+  await clock.advance(1000)
+  const p = handed.progress()
+  expect(p.steps).toEqual({ done: 1, total: 3, at: 2, now: 'Write the test' })
+  expect(p.activity).toBe('Reading WorkflowCanvas.tsx')
+  // 1,000 + 20,000 + 500 of a 1M window is 2%; Sonnet 5.5 costs $2 / $10 / $0.1 per million.
+  expect(p.tokens).toBe(21_500)
+  expect(p.contextPct).toBe(2)
+  expect(p.costUsd).toBe(0.01)
+  expect(p.updated).toBeGreaterThan(first.updated)
+
+  // Nothing changed: the file is not written again.
+  const writes = handed.progressWrites()
+  await clock.advance(5000)
+  expect(handed.progressWrites()).toBe(writes)
+
+  // The answer is done: nothing is going on now. The list moves on.
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  await $.tool.call({ tool: 'mcp__ccd_turn__update_plan', advance: true } as never)
+  await clock.advance(1000)
+  const done = handed.progress()
+  expect(done.activity).toBe('')
+  expect(done.steps).toEqual({ done: 2, total: 3, at: 3, now: 'Ship' })
+
+  // A subagent's request and tool call are not the chat's own.
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  await $.tool.call({ tool: 'Grep', pattern: 'x', agentId: 'a1' } as never)
+  await clock.advance(1000)
+  expect(handed.progress().activity).toBe('')
+})
+
+test('outside Le Fluff no progress.json is written', async ($, on) => {
+  let writes = 0
+  on('fs.write', async () => {
+    writes++
+
+    return { value: undefined } as never
+  })
+  const ask = request($, on)
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on)
+  await $.tool.call({ tool: LIST, items } as never)
+  await $.tool.call({ tool: 'Read', file_path: 'C:\\repo\\a.ts' } as never)
+  await ask()
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  await clock.advance(5000)
+  expect(writes).toBe(0)
+})
+
+test('a helper card shows its steps, what it does now, its numbers and a bar of its steps', async ($, on) => {
+  const handed = folder(on)
+  const files = leFluffFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  const progress = (more: Record<string, unknown> = {}) => ({
+    steps: { done: 2, total: 5, at: 3, now: 'Write the test' },
+    activity: 'Reading WorkflowCanvas.tsx',
+    contextPct: 41,
+    tokens: 82_000,
+    costUsd: 1.2,
+    started: Date.parse('2026-11-09T11:59:00Z'),
+    updated: Date.parse('2026-11-09T11:59:30Z'),
+    ...more,
+  })
+  files.set([helper({ progress: progress() })])
+  await clock.advance(1000)
+  let card = handed().panel!.rows.find(row => row.press)!
+  expect(card.height).toBe(78)
+  expect(card.alt).toBe('Le Fluff: step 5 - sub 1: Sonnet 5.5 · high, Working, Step 3 of 5: Write the test')
+  expect(card.svg).toContain('>Step 3 of 5: Write the test<')
+  expect(card.svg).toContain('>Reading WorkflowCanvas.tsx<')
+  // Context, tokens, cost and the time from its start to now; its AI works, so the clock runs.
+  expect(card.svg).toContain('ctx 41% · 82k  ≈$1.20  1:01')
+  // The bar is 2 of 5 steps in the card's colour, of the 376 pixels of its length.
+  expect(card.svg).toContain('width="150" height="4" rx="2" fill="#8f8cf4"')
+  await clock.advance(2000)
+  expect(handed().panel!.rows.find(row => row.press)!.svg).toContain('ctx 41% · 82k  ≈$1.20  1:03')
+
+  // Its AI waits: no activity line, and the clock stands at its last news.
+  files.set([helper({ state: 'waiting', progress: progress() })])
+  await clock.advance(1000)
+  card = handed().panel!.rows.find(row => row.press)!
+  expect(card.svg).not.toContain('Reading WorkflowCanvas.tsx')
+  expect(card.svg).toContain('0:30')
+
+  // All steps done, and no steps at all: the bar then follows the context, grey, as a subagent's does.
+  files.set([helper({ progress: progress({ steps: { done: 5, total: 5, at: 5, now: 'Ship' } }) })])
+  await clock.advance(1000)
+  expect(handed().panel!.rows.find(row => row.press)!.svg).toContain('>All steps done (5/5)<')
+  files.set([helper({ progress: progress({ steps: null }) })])
+  await clock.advance(1000)
+  card = handed().panel!.rows.find(row => row.press)!
+  expect(card.svg).toContain('Read AGENTS.md and fix the panel.')
+  expect(card.svg).toContain('class="m" x="42" y="70" width="154" height="4"')
+  expect(card.alt).toBe('Le Fluff: step 5 - sub 1: Sonnet 5.5 · high, Working')
+
+  // A card without progress looks as before, and a ChatGPT helper never shows one.
+  files.set([helper(), helper({ id: 'chat-2', ai: 'chatgpt', progress: progress() })])
+  await clock.advance(1000)
+  const cards = handed().panel!.rows.filter(row => row.press)
+  expect(cards.map(row => row.height)).toEqual([58, 58])
+  expect(cards[1]!.svg).not.toContain('ctx 41%')
+
+  // A progress that is not one is left out, and numbers out of range are cut.
+  files.set([helper({ progress: 'x' }), helper({ id: 'chat-3', progress: progress({ contextPct: 900, steps: { done: 9, total: 3, at: 99, now: 'x'.repeat(500) } }) })])
+  await clock.advance(1000)
+  const odd = handed().panel!.rows.filter(row => row.press)
+  expect(odd[0]!.height).toBe(58)
+  expect(odd[1]!.svg).toContain('ctx 100%')
+  expect(odd[1]!.alt).toContain('All steps done (3/3)')
+})
+
+test('in Hebrew the card is mirrored and its words are in Hebrew', { options: { language: 'he' } }, async ($, on) => {
+  const handed = folder(on)
+  const files = leFluffFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  files.set([helper({ progress: { steps: { done: 1, total: 4, at: 2, now: 'בדיקה' }, activity: '', contextPct: 10, tokens: 5000, costUsd: 0.5, started: 0, updated: 0 } })])
+  await clock.advance(1000)
+  const card = handed().panel!.rows.find(row => row.press)!
+  expect(card.svg).toContain('שלב 2 מתוך 4: בדיקה')
+  expect(card.svg).toContain('direction="rtl"')
 })
