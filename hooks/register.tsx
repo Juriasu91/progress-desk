@@ -607,12 +607,19 @@ const plannedOf = (f: Flow | null, list: AgentRun[]): Planned[] => {
   return (f.tasks ?? []).map((t, i) => ({ ...t, n: i + 1 })).filter(t => !started.has(norm(t.title)))
 }
 
-const totals = (list: AgentRun[], at: number) => {
-  const cost = list.reduce((s, a) => s + a.costUsd, 0)
-  const tokens = list.reduce((s, a) => s + a.tokens, 0)
-  const start = Math.min(...list.map(a => a.startedAt))
-  const end = Math.max(...list.map(a => a.endedAt ?? Math.max(at, a.startedAt)))
-  return { cost, tokens, time: list.length ? end - start : 0 }
+// What the helper chats add to the totals (see helperSum): their cost and tokens, and when each started and ended.
+type HelperSum = { cost: number; tokens: number; spans: { start: number; end: number }[] }
+const NO_HELPERS: HelperSum = { cost: 0, tokens: 0, spans: [] }
+
+// Cost, tokens and time at the top: the subagents and, inside Le Fluff, the helper chats. The time runs from the
+// first start to the last end. Without helper chats the totals are those of the subagents alone.
+const totals = (list: AgentRun[], at: number, extra: HelperSum = NO_HELPERS) => {
+  const cost = list.reduce((s, a) => s + a.costUsd, 0) + extra.cost
+  const tokens = list.reduce((s, a) => s + a.tokens, 0) + extra.tokens
+  const spans = [...list.map(a => ({ start: a.startedAt, end: a.endedAt ?? Math.max(at, a.startedAt) })), ...extra.spans]
+  const start = Math.min(...spans.map(x => x.start))
+  const end = Math.max(...spans.map(x => x.end))
+  return { cost, tokens, time: spans.length ? end - start : 0 }
 }
 
 // --- desktop drawings: each row is one SVG, as the band above the prompt is.
@@ -1143,7 +1150,7 @@ async function sideOf(
   const finishedCmds = cmds.filter(c => c.status !== 'running').reverse()
   const cmdAt = Math.max(at, ...cmds.map(c => c.startedAt))
   const planned = plannedOf(f, list)
-  const t = totals(list, at)
+  const t = totals(list, at, await helperTotals($))
   const title = f && !f.isFinished ? f.title : ''
   const summary = `≈${fmtCost(t.cost)}, ${fmtTokens(t.tokens)} ${s.tokensWord}, ${fmtTime(t.time)}`
   const drawing = (source: string, height: number, alt: string): SideRow => ({ svg: alwaysDark(source), width: SIDE_W, height, alt })
@@ -1208,6 +1215,44 @@ async function pressesOf($: EngineInterface): Promise<{ n: number; id: string }[
 const HELPERS = 'helpers.json'
 const MAX_HELPERS = 20
 let helpers: HelperChat[] = []
+
+// The last numbers of each Claude helper chat this chat saw (by id), for the totals at the top of the panel. helpers.json
+// drops a helper that was closed, but what it cost still counts, so this stays for as long as the chat's session runs.
+// A ChatGPT helper, or one that never sent progress, is not in it: it adds nothing.
+type HelperSeen = { tokens: number; costUsd: number; started: number; updated: number; working: boolean }
+const seenHelpers = new Map<string, HelperSeen>()
+const MAX_SEEN = 500
+
+// The helpers that are in this look's helpers.json keep their numbers; the others are closed and stand at their last news.
+// A number never goes down: a helper that continues in a new session starts its own count again.
+function noteHelpers(): void {
+  for (const seen of seenHelpers.values()) seen.working = false
+  for (const h of helpers) {
+    const p = h.progress
+    if (!p) continue
+    const before = seenHelpers.get(h.id)
+    if (!before && seenHelpers.size >= MAX_SEEN) continue
+    seenHelpers.set(h.id, {
+      tokens: Math.max(before?.tokens ?? 0, p.tokens),
+      costUsd: Math.max(before?.costUsd ?? 0, p.costUsd),
+      started: before && before.started > 0 && (p.started <= 0 || before.started < p.started) ? before.started : p.started,
+      updated: Math.max(before?.updated ?? 0, p.updated),
+      working: h.state === 'working',
+    })
+  }
+}
+
+// What the helper chats add to the totals. A helper whose AI works ends at `clockNow`, as its card's clock does;
+// a waiting, stopped or closed one ends at its last news. A helper without a start adds no time.
+const helperSum = (clockNow: number): HelperSum => {
+  const sum: HelperSum = { cost: 0, tokens: 0, spans: [] }
+  for (const h of seenHelpers.values()) {
+    sum.cost += h.costUsd
+    sum.tokens += h.tokens
+    if (h.started > 0) sum.spans.push({ start: h.started, end: Math.max(h.started, h.working ? clockNow : h.updated) })
+  }
+  return sum
+}
 
 const words = (v: unknown, max: number): string => clip(oneLine(v), max)
 
@@ -1293,6 +1338,25 @@ async function writeProgress($: EngineInterface): Promise<void> {
   }
 }
 
+// The helper chats' part of the totals, now. Nothing without a helper chat, so the totals are the subagents' alone.
+async function helperTotals($: EngineInterface): Promise<HelperSum> {
+  if (seenHelpers.size === 0) return NO_HELPERS
+  try {
+    return helperSum(await $.clock.now())
+  } catch {
+    return NO_HELPERS
+  }
+}
+
+// The totals must never break a look at the helper chats.
+function noteHelpersSafely(): void {
+  try {
+    noteHelpers()
+  } catch {
+    // The totals stay as they were.
+  }
+}
+
 // True when the first helper chat appeared with this look.
 async function readHelpers($: EngineInterface): Promise<boolean> {
   if (!leFluff) return false
@@ -1300,8 +1364,9 @@ async function readHelpers($: EngineInterface): Promise<boolean> {
   try {
     text = await $.fs.read(`${leFluff}/${HELPERS}`)
   } catch {
-    // No file: no helper chat.
+    // No file: no helper chat. What the closed ones cost still counts.
     helpers = []
+    noteHelpersSafely()
     return false
   }
   let saved: { helpers?: unknown }
@@ -1313,6 +1378,7 @@ async function readHelpers($: EngineInterface): Promise<boolean> {
   }
   const had = helpers.length
   helpers = Array.isArray(saved?.helpers) ? saved.helpers.slice(0, MAX_HELPERS).map(helperOf).filter((h): h is HelperChat => !!h) : []
+  noteHelpersSafely()
   return had === 0 && helpers.length > 0
 }
 
@@ -1504,6 +1570,8 @@ export const register: Register = (on, options) => {
     hasButtons = !!leFluff && (await $.env.get('LEFLUFF_BAND_BUTTONS').catch(() => undefined)) === '1'
     handed = ''
     progressHanded = ''
+    // A /clear or a compact goes on in the same process, and the helper chats' cost goes on with it.
+    if (e.source !== 'clear' && e.source !== 'compact') seenHelpers.clear()
     Object.assign(me, { started: leFluff ? await $.clock.now() : 0, tokens: 0, costUsd: 0, contextTokens: 0, contextMax: 0, activity: '' })
     const started = await next(e)
     lang = await detectLang($, options.language)
@@ -1772,7 +1840,7 @@ export const register: Register = (on, options) => {
     const cmdAt = Math.max(at, ...cmds.map(c => c.startedAt))
     const finishedCount = finished.length + finishedCmds.length
     const planned = plannedOf(f, list)
-    const t = totals(list, at)
+    const t = totals(list, at, await helperTotals($))
     // The pane's title says "Agents"; inside, only the flow's own name.
     const title = f && !f.isFinished ? f.title : ''
 

@@ -766,6 +766,138 @@ test('a helper card shows its steps, what it does now, its numbers and a bar of 
   expect(odd[1]!.alt).toContain('All steps done (3/3)')
 })
 
+// The totals at the top of the panel: Cost, Tokens and Time add up the helper chats too.
+// A subagent's request: Sonnet 5.5, 1,000 in, 500 out, 20,000 from the cache = 21,500 tokens, about $0.011.
+const subagentRequest = ($: Engine, on: On) => {
+  on('turn.step', async function* () {
+    return {
+      turnId: 't1',
+      index: 0,
+      answer: '',
+      toolUses: [],
+      usage: { model: 'claude-sonnet-5-5', input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 20_000, cache_creation_input_tokens: 0 },
+    } as never
+  })
+
+  return async () => {
+    const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-sonnet-5-5', messageCount: 3, agentId: 'a1' } as never)
+    for await (const chunk of stream) void chunk
+  }
+}
+
+const helperProgress = (more: Record<string, unknown> = {}) => ({
+  steps: null,
+  activity: '',
+  contextPct: 8,
+  tokens: 82_000,
+  costUsd: 1.2,
+  started: Date.parse('2026-11-09T11:59:00Z'),
+  updated: Date.parse('2026-11-09T11:59:30Z'),
+  ...more,
+})
+
+test('the totals add up the helper chats: a closed one still counts, a ChatGPT one adds nothing', async ($, on) => {
+  const handed = folder(on)
+  const files = leFluffFiles(on)
+  const ask = subagentRequest($, on)
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  const header = () => handed().panel!.rows[0]!.alt
+
+  // A helper chat alone: its cost, its tokens, and its time from its start to now while its AI works.
+  files.set([helper({ progress: helperProgress() })])
+  await clock.advance(1000)
+  expect(header()).toBe('≈$1.20, 82k tokens, 1:01')
+
+  // A subagent beside it: the two add up, and the time runs from the first start to the last end.
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  await ask()
+  await clock.advance(1000)
+  expect(header()).toBe('≈$1.21, 104k tokens, 1:02')
+
+  // A helper that waits stands at its last news; the subagent that runs on is the last end.
+  files.set([helper({ state: 'waiting', progress: helperProgress() })])
+  await clock.advance(1000)
+  expect(header()).toBe('≈$1.21, 104k tokens, 1:03')
+
+  // The subagent ends: now the last end is the later of the two, and the clock stands still.
+  await $.turn.complete({ reason: 'answer', answer: 'ok', agentId: 'a1' } as never)
+  await clock.advance(3000)
+  const stands = header()
+  expect(stands).toBe('≈$1.21, 104k tokens, 1:03')
+  await clock.advance(2000)
+  expect(header()).toBe(stands)
+
+  // The helper is closed and helpers.json drops it: what it cost still counts, and the time does not move.
+  files.set(null)
+  await clock.advance(2000)
+  expect(header()).toBe(stands)
+  files.set([])
+  await clock.advance(2000)
+  expect(header()).toBe(stands)
+
+  // A ChatGPT helper has no numbers of its own to show, and adds nothing, even if a file said otherwise.
+  // A Claude helper that sends no progress adds nothing either.
+  files.set([
+    helper({ id: 'chat-2', ai: 'chatgpt', progress: helperProgress({ tokens: 500_000, costUsd: 9 }) }),
+    helper({ id: 'chat-3', progress: null }),
+  ])
+  await clock.advance(1000)
+  expect(header()).toBe(stands)
+
+  // A second Claude helper adds to the first, which is closed and still counts.
+  files.set([helper({ id: 'chat-4', state: 'waiting', progress: helperProgress({ tokens: 10_000, costUsd: 0.4, started: Date.parse('2026-11-09T11:58:00Z'), updated: Date.parse('2026-11-09T11:58:20Z') }) })])
+  await clock.advance(1000)
+  expect(header()).toBe('≈$1.61, 114k tokens, 2:03')
+
+  // A progress that is half written for a moment does not drop what the helper cost, and a number never goes down.
+  files.set([helper({ id: 'chat-4', state: 'waiting', progress: null }), helper({ state: 'waiting', progress: helperProgress({ tokens: 1_000, costUsd: 0.1 }) })])
+  await clock.advance(1000)
+  expect(header()).toBe('≈$1.61, 114k tokens, 2:03')
+})
+
+test('the totals of a chat with no helper chat are those of its subagents alone', async ($, on) => {
+  const handed = folder(on)
+  const files = leFluffFiles(on)
+  const ask = subagentRequest($, on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  await ask()
+  await clock.advance(1000)
+  const alone = handed().panel!.rows[0]!.alt
+  expect(alone).toBe('≈$0.01, 22k tokens, 0:01')
+
+  // helpers.json with a helper that has no progress, or a helper whose AI is ChatGPT, changes nothing.
+  files.set([helper(), helper({ id: 'chat-2', ai: 'chatgpt', progress: helperProgress() })])
+  await clock.advance(1000)
+  expect(handed().panel!.rows[0]!.alt).toBe('≈$0.01, 22k tokens, 0:02')
+})
+
+test('outside Le Fluff the totals are those of the subagents, and the helper file is not read', async ($, on) => {
+  const read: string[] = []
+  on('fs.read', async (_, e) => {
+    read.push(e.path)
+    throw new Error('ENOENT')
+  })
+  on('ui.panes', async () => ({ value: [] }) as never)
+  const ask = subagentRequest($, on)
+  const clock = await session($, on)
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  await ask()
+  await clock.advance(1000)
+  const ui = await $.ui.mount({
+    plugin: 'progress-desk',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'desk-agents',
+    props: { title: 'Agents', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+  } as never)
+  const texts = (await ui.findAll({ type: 'Text' })).map(one => one.text ?? '')
+  await ui.unmount()
+  expect(texts.some(t => t.includes('≈$0.01') && t.includes('22k tokens'))).toBe(true)
+  expect(read.some(path => path.includes('helpers.json'))).toBe(false)
+})
+
 test('in Hebrew the card is mirrored and its words are in Hebrew', { options: { language: 'he' } }, async ($, on) => {
   const handed = folder(on)
   const files = leFluffFiles(on)
