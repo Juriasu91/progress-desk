@@ -47,6 +47,24 @@ export type AgentRun = {
   stepNote?: string
 }
 
+export type CommandStatus = 'running' | 'done' | 'failed' | 'stopped'
+
+/** A shell command the chat runs in the background (Bash or PowerShell with run_in_background), as the Agents panel shows it. */
+export type BgCommand = {
+  /** The background task's id, as the tool result names it. */
+  id: string
+  tool: string
+  /** The words the chat gave the command, else the start of the command. */
+  title: string
+  status: CommandStatus
+  startedAt: number
+  endedAt?: number
+  /** Set when it ended with an exit code. */
+  exitCode?: number
+  /** Where Claude Code writes the command's output; the end of the command is the last line of it. */
+  file: string
+}
+
 export type Panel = {
   isCompact: boolean
   isDoneCollapsed: boolean
@@ -58,6 +76,8 @@ declare module 'claude-code' {
     'progress-desk': {
       flow: Flow | null
       agents: AgentRun[]
+      /** The shell commands this chat runs in the background. */
+      commands: BgCommand[]
       panel: Panel
       now: number
       plan: PlanStep[]

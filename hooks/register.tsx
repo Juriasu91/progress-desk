@@ -2,7 +2,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentRun, Flow, Panel, Phase, PlannedTask, PlanStatus, PlanStep } from '../types'
+import type { AgentRun, BgCommand, Flow, Panel, Phase, PlannedTask, PlanStatus, PlanStep } from '../types'
 
 const flow = atom({ plugin: 'progress-desk', key: 'flow' } as const, null)
 const agents = atom({ plugin: 'progress-desk', key: 'agents' } as const, [])
@@ -13,6 +13,7 @@ const panel = atom({ plugin: 'progress-desk', key: 'panel' } as const, {
 })
 const now = atom({ plugin: 'progress-desk', key: 'now' } as const, 0)
 const plan = atom({ plugin: 'progress-desk', key: 'plan' } as const, [])
+const commands = atom({ plugin: 'progress-desk', key: 'commands' } as const, [])
 const shownInLeFluff = atom({ plugin: 'progress-desk', key: 'shownInLeFluff' } as const, 0)
 
 const PANE = 'desk-agents'
@@ -66,6 +67,12 @@ const STRINGS = {
     step: 'Step',
     of: 'of',
     allStepsDone: 'All steps done',
+    commands: 'Background commands',
+    command: 'Command',
+    cmdRunning: 'Running',
+    cmdFailed: 'Failed, exit code',
+    cmdFailedNoCode: 'Failed',
+    cmdStopped: 'Stopped',
     tier: { light: 'light', medium: 'medium', careful: 'careful', heavy: 'heavy', fable: 'fable', other: 'other' },
     effort: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
   },
@@ -105,6 +112,12 @@ const STRINGS = {
     step: 'Шаг',
     of: 'из',
     allStepsDone: 'Все шаги выполнены',
+    commands: 'Фоновые команды',
+    command: 'Команда',
+    cmdRunning: 'Работает',
+    cmdFailed: 'Ошибка, код выхода',
+    cmdFailedNoCode: 'Ошибка',
+    cmdStopped: 'Остановлена',
     tier: { light: 'light', medium: 'medium', careful: 'careful', heavy: 'heavy', fable: 'fable', other: 'other' },
     effort: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
   },
@@ -144,6 +157,12 @@ const STRINGS = {
     step: 'שלב',
     of: 'מתוך',
     allStepsDone: 'כל השלבים הושלמו',
+    commands: 'פקודות ברקע',
+    command: 'פקודה',
+    cmdRunning: 'פועלת',
+    cmdFailed: 'נכשלה, קוד יציאה',
+    cmdFailedNoCode: 'נכשלה',
+    cmdStopped: 'נעצרה',
     tier: { light: 'קל', medium: 'בינוני', careful: 'זהיר', heavy: 'כבד', fable: 'פייבל', other: 'אחר' },
     effort: { low: 'נמוך', medium: 'בינוני', high: 'גבוה', xhigh: 'גבוה מאוד', max: 'מקסימלי' },
   },
@@ -850,6 +869,49 @@ ${statusMark(mx(W, W - 8), 16, 'planned', color)}
   )
 }
 
+// --- shell commands the chat runs in the background: one small card each.
+
+const CMD_H = 46
+const RED = '#D0453F'
+const GREY = '#9a9a96'
+
+const commandElapsed = (c: BgCommand, at: number): number => (c.endedAt ?? Math.max(at, c.startedAt)) - c.startedAt
+
+// "Running", "Done", "Failed, exit code 1" or "Stopped", in the panel's language.
+const commandState = (c: BgCommand): string => {
+  const s = tr()
+  if (c.status === 'running') return s.cmdRunning
+  if (c.status === 'done') return s.done
+  if (c.status === 'stopped') return s.cmdStopped
+  return c.exitCode === undefined ? s.cmdFailedNoCode : `${s.cmdFailed} ${c.exitCode}`
+}
+
+const commandColor = (c: BgCommand): string => (c.status === 'failed' ? RED : c.status === 'done' ? DONE : c.status === 'stopped' ? GREY : ACCENT)
+
+const commandAlt = (c: BgCommand, at: number): string => `${c.title || tr().command}: ${commandState(c)}, ${fmtTime(commandElapsed(c, at))}`
+
+// A small terminal window on the left (">_"), the usual working mark while it runs, a check, a cross or a square at the end.
+const commandSvg = (W: number, c: BgCommand, at: number): string => {
+  const color = commandColor(c)
+  const textW = W - 42 - 22
+  // The window and the prompt are drawn in their own box, which Hebrew moves to the right edge; the prompt is not mirrored.
+  const icon = `<g transform="translate(${mx(W, 3, 26)},9)" opacity="${c.status === 'stopped' ? 0.6 : 1}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="26" height="22" rx="4"/><path d="M7 7l5 4-5 4"/><path d="M14 16h6"/></g>`
+  const mark =
+    c.status === 'stopped'
+      ? `<rect class="m" x="${mx(W, W - 12, 8)}" y="12" width="8" height="8" rx="1.5"/>`
+      : statusMark(mx(W, W - 8), 16, c.status, color)
+  return svg(
+    W,
+    CMD_H,
+    `${icon}
+<text class="t" ${startText(W, 42, 18)} font-family="${FONT}" font-size="13" font-weight="600">${xml(fitText(c.title || tr().command, 13, textW))}</text>
+<text ${startText(W, 42, 34)} font-family="${FONT}" font-size="11"><tspan fill="${color}">${xml(commandState(c))}</tspan></text>
+<text class="s" ${endText(W, W - 22, 34)} font-family="${FONT}" font-size="11" font-variant-numeric="tabular-nums">${fmtTime(commandElapsed(c, at))}</text>
+${mark}
+<line class="ln" x1="0" y1="${CMD_H - 0.5}" x2="${W}" y2="${CMD_H - 0.5}"/>`,
+  )
+}
+
 // How far a helper chat is, as the progress-desk of that chat wrote it (see writeProgress) and Le Fluff handed on.
 type HelperProgress = {
   steps: { done: number; total: number; at: number; now: string } | null
@@ -1076,6 +1138,10 @@ async function sideOf(
   const at = Math.max(await read($, now), ...list.map(a => a.startedAt), 0)
   const running = list.filter(a => a.status === 'running').reverse()
   const finished = list.filter(a => a.status !== 'running').reverse()
+  const cmds = await read($, commands)
+  const runningCmds = cmds.filter(c => c.status === 'running').reverse()
+  const finishedCmds = cmds.filter(c => c.status !== 'running').reverse()
+  const cmdAt = Math.max(at, ...cmds.map(c => c.startedAt))
   const planned = plannedOf(f, list)
   const t = totals(list, at)
   const title = f && !f.isFinished ? f.title : ''
@@ -1101,8 +1167,15 @@ async function sideOf(
   if (list.length === 0 && planned.length === 0) rows.push({ text: s.empty })
   if (running.length > 0) rows.push({ text: `${s.running} · ${running.length}` })
   for (const a of running) rows.push(drawing(agentSvg(SIDE_W, a, at), 66, `${a.description}: ${modelName(a.model)}, ${s.isRunning}`))
-  if (finished.length > 0) rows.push({ button: { id: 'done', label: `${p.isDoneCollapsed ? (isRtl() ? '◂' : '▸') : '▾'} ${s.finished} · ${finished.length}` } })
-  if (!p.isDoneCollapsed) for (const a of finished) rows.push(drawing(agentSvg(SIDE_W, a, at), 66, `${a.description}: ${modelName(a.model)}, ${s.isFinished}`))
+  // Shell commands that run in the background: running ones under their own head, finished ones under the Finished head with the subagents.
+  if (runningCmds.length > 0) rows.push({ text: `${s.commands} · ${runningCmds.length}` })
+  for (const c of runningCmds) rows.push(drawing(commandSvg(SIDE_W, c, cmdAt), CMD_H, commandAlt(c, cmdAt)))
+  const finishedCount = finished.length + finishedCmds.length
+  if (finishedCount > 0) rows.push({ button: { id: 'done', label: `${p.isDoneCollapsed ? (isRtl() ? '◂' : '▸') : '▾'} ${s.finished} · ${finishedCount}` } })
+  if (!p.isDoneCollapsed) {
+    for (const a of finished) rows.push(drawing(agentSvg(SIDE_W, a, at), 66, `${a.description}: ${modelName(a.model)}, ${s.isFinished}`))
+    for (const c of finishedCmds) rows.push(drawing(commandSvg(SIDE_W, c, cmdAt), CMD_H, commandAlt(c, cmdAt)))
+  }
   if (planned.length > 0) rows.push({ text: `${s.planned} · ${planned.length}` })
   for (const pl of planned) rows.push(drawing(plannedSvg(SIDE_W, pl), 46, `${pl.n}. ${pl.title}: ${s.isPlanned}`))
   return side(rows)
@@ -1311,6 +1384,119 @@ async function handOver($: EngineInterface): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Shell commands in the background: a Bash or PowerShell call that Claude Code moved to the background (run_in_background, or
+// moved there when it ran long) answers "Command running in background with ID: <id>. Output is being written to: <file>".
+// Claude Code writes the end into the last line of that file: "[exited with code N]", or "[killed]" for one that was stopped.
+// So the mod notes the id and the file at the call, and looks at the end of the file once a second, reading only the last bytes,
+// and only when the file's size changed. A command that was stopped with TaskStop ends at once. Only the main chat's own commands
+// are noted: a subagent's stay off the panel, as its own to-do list does. Monitor watches are not noted: they have no such file.
+
+const MAX_COMMANDS = 50
+// The end of the file is read with this many bytes at most, however large the file is.
+const CMD_TAIL = 256
+// A command that shows no end after this long is shown as Stopped, so no card runs for ever.
+const CMD_MAX_RUN = 12 * 3600 * 1000
+const BG_FILE = /written to:\s*(.+?\.output)/
+const BG_ID = /\bID:\s*([\w-]{1,64})/
+const BG_START = /^\s*Command running in background/
+const EXIT_LINE = /\[(?:exited with code (-?\d+)|(killed))\]\s*$/
+
+// The size of each command's file when it was last looked at.
+const seenSize = new Map<string, number>()
+
+// The task id and the output file from what a Bash or PowerShell call answered, or null for a call that ran in front.
+const backgroundTask = (passed: unknown): { id: string; file: string } | null => {
+  if (!passed || typeof passed !== 'object') return null
+  const r = passed as { text?: unknown; result?: unknown; isError?: unknown; deny?: unknown }
+  if (r.deny !== undefined || r.isError) return null
+  const rec = r.result && typeof r.result === 'object' ? (r.result as Record<string, unknown>) : null
+  const text = [r.text, r.result, rec?.stdout].filter((v): v is string => typeof v === 'string').join('\n')
+  const named = typeof rec?.backgroundTaskId === 'string' && /^[\w-]{1,64}$/.test(rec.backgroundTaskId) ? rec.backgroundTaskId : ''
+  // The answer of a call that ran in front never starts with these words, whatever it prints.
+  if (!named && !BG_START.test(text)) return null
+  const id = named || BG_ID.exec(text)?.[1]
+  const file = BG_FILE.exec(text)?.[1]?.trim()
+  return id && file ? { id, file } : null
+}
+
+// Notes a background command; true when the call started one. Never throws: a chat must not break for a card.
+async function trackCommand($: EngineInterface, tool: string, args: Args, passed: unknown): Promise<boolean> {
+  try {
+    const task = backgroundTask(passed)
+    if (!task) return false
+    const at = await $.clock.now()
+    const run: BgCommand = {
+      id: task.id,
+      tool,
+      title: clip(oneLine(args.description) || oneLine(args.command), MAX_TITLE),
+      status: 'running',
+      startedAt: at,
+      file: task.file,
+    }
+    seenSize.delete(task.id)
+    await update($, commands, list => [...list.filter(c => c.id !== run.id), run].slice(-MAX_COMMANDS))
+    await update($, now, () => at)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// TaskStop ended these commands.
+async function stopCommands($: EngineInterface, args: Args, passed: unknown): Promise<void> {
+  try {
+    const r = passed as { deny?: unknown; isError?: unknown } | undefined
+    if (!r || r.deny !== undefined || r.isError) return
+    const id = oneLine(args.task_id) || oneLine(args.shell_id)
+    if (!id) return
+    const at = await $.clock.now()
+    await update($, commands, list => list.map(c => (c.id === id && c.status === 'running' ? { ...c, status: 'stopped', endedAt: at } : c)))
+  } catch {
+    // The file's own last line says the same.
+  }
+}
+
+// How a running command ended, or null while it runs.
+async function lookAtCommand($: EngineInterface, c: BgCommand, at: number): Promise<Pick<BgCommand, 'status' | 'exitCode'> | null> {
+  if (at - c.startedAt > CMD_MAX_RUN) return { status: 'stopped' }
+  try {
+    const { size } = await $.fs.stat(c.file)
+    // The end is only looked for when the file grew: a test log can be many MB.
+    if (seenSize.get(c.id) === size) return null
+    const offset = Math.max(0, size - CMD_TAIL)
+    const tail = String(await $.fs.read(c.file, { offset, length: size - offset }))
+    seenSize.set(c.id, size)
+    const end = EXIT_LINE.exec(tail)
+    if (!end) return null
+    if (end[2]) return { status: 'stopped' }
+    const code = Number(end[1])
+    return code === 0 ? { status: 'done', exitCode: 0 } : { status: 'failed', exitCode: code }
+  } catch {
+    // The file is not there yet, or cannot be read now: looked at again.
+    return null
+  }
+}
+
+async function watchCommands($: EngineInterface): Promise<void> {
+  const running = (await read($, commands)).filter(c => c.status === 'running')
+  if (running.length === 0) return
+  const at = await $.clock.now()
+  const ended = new Map<string, Pick<BgCommand, 'status' | 'exitCode'>>()
+  for (const c of running) {
+    const how = await lookAtCommand($, c, at)
+    if (how) ended.set(c.id, how)
+  }
+  if (ended.size === 0) return
+  await update($, commands, list =>
+    list.map(c => {
+      const how = ended.get(c.id)
+      return how && c.status === 'running' ? { ...c, ...how, endedAt: at } : c
+    }),
+  )
+  await update($, now, () => at)
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     // Read first, so the terminal draws no row of its own while the rest of the start runs.
@@ -1352,13 +1538,19 @@ export const register: Register = (on, options) => {
       description: 'Show or hide the panel of subagents: what each is doing, with model, context, cost and time',
     })
 
-    // Ticks the running agents' clocks; quiet when nothing runs.
+    // Ticks the running agents' and commands' clocks, and looks for the end of each background command; quiet when nothing runs.
     $.clock.every(1000, () => {
       void (async () => {
-        const list = await read($, agents)
-        if (!list.some(a => a.status === 'running')) return
-        const at = await $.clock.now()
-        await update($, now, () => at)
+        try {
+          await watchCommands($)
+          const list = await read($, agents)
+          const cmds = await read($, commands)
+          if (!list.some(a => a.status === 'running') && !cmds.some(c => c.status === 'running')) return
+          const at = await $.clock.now()
+          await update($, now, () => at)
+        } catch {
+          // Looked at again a second later.
+        }
       })()
     })
 
@@ -1425,6 +1617,10 @@ export const register: Register = (on, options) => {
       // Inside Le Fluff the chat that opened this one shows what it does now, in the same words as for a subagent.
       if (leFluff) me.activity = activity(tool, args)
       const passed = await next(e)
+      // A shell command in the background gets a card; TaskStop ends one.
+      if (tool === 'Bash' || tool === 'PowerShell') {
+        if ((await trackCommand($, tool, args, passed)) && options.autoOpen !== 'never') await autoOpen($, 'any-agent').catch(() => undefined)
+      } else if (tool === 'TaskStop') await stopCommands($, args, passed)
       turnCalls++
       if (isListSeen || isNudged || turnCalls < NUDGE_AFTER || !passed || typeof passed !== 'object' || 'deny' in passed) return passed
       isNudged = true
@@ -1570,6 +1766,11 @@ export const register: Register = (on, options) => {
 
     const running = list.filter(a => a.status === 'running').reverse()
     const finished = list.filter(a => a.status !== 'running').reverse()
+    const cmds = await read($, commands)
+    const runningCmds = cmds.filter(c => c.status === 'running').reverse()
+    const finishedCmds = cmds.filter(c => c.status !== 'running').reverse()
+    const cmdAt = Math.max(at, ...cmds.map(c => c.startedAt))
+    const finishedCount = finished.length + finishedCmds.length
     const planned = plannedOf(f, list)
     const t = totals(list, at)
     // The pane's title says "Agents"; inside, only the flow's own name.
@@ -1586,7 +1787,7 @@ export const register: Register = (on, options) => {
     const toggleDone = (
       <Button
         key="done"
-        label={`${p.isDoneCollapsed ? (isRtl() ? '◂' : '▸') : '▾'} ${s.finished} · ${finished.length}`}
+        label={`${p.isDoneCollapsed ? (isRtl() ? '◂' : '▸') : '▾'} ${s.finished} · ${finishedCount}`}
         plain
         onPress={() => update($, panel, prev => ({ ...prev, isDoneCollapsed: !prev.isDoneCollapsed }))}
       />
@@ -1614,8 +1815,11 @@ export const register: Register = (on, options) => {
         )
       }
       const shownDone = p.isDoneCollapsed ? 0 : finished.length
-      const lines = 1 + (isEmpty ? 1 : 0) + (running.length > 0 ? 1 : 0) + (finished.length > 0 ? 1 : 0) + (planned.length > 0 ? 1 : 0)
-      const gridH = headerHeight(title) + lines * LINE_H + (running.length + shownDone) * 66 + planned.length * 46
+      const shownDoneCmds = p.isDoneCollapsed ? 0 : finishedCmds.length
+      const lines =
+        1 + (isEmpty ? 1 : 0) + (running.length > 0 ? 1 : 0) + (runningCmds.length > 0 ? 1 : 0) + (finishedCount > 0 ? 1 : 0) + (planned.length > 0 ? 1 : 0)
+      const gridH =
+        headerHeight(title) + lines * LINE_H + (running.length + shownDone) * 66 + (runningCmds.length + shownDoneCmds) * CMD_H + planned.length * 46
       return (
         <Box flexDirection="column">
           {/* The grid sizes the pane; the content is placed over it, as an
@@ -1631,10 +1835,18 @@ export const register: Register = (on, options) => {
             {running.map(a => (
               <Svg key={a.id} source={agentSvg(W, a, at)} alt={`${a.description}: ${modelName(a.model)}, ${s.isRunning}`} width={W} height={66} />
             ))}
-            {finished.length > 0 && toggleDone}
+            {runningCmds.length > 0 && section('h-cmd', `${s.commands} · ${runningCmds.length}`)}
+            {runningCmds.map(c => (
+              <Svg key={`cmd-${c.id}`} source={commandSvg(W, c, cmdAt)} alt={commandAlt(c, cmdAt)} width={W} height={CMD_H} />
+            ))}
+            {finishedCount > 0 && toggleDone}
             {!p.isDoneCollapsed &&
               finished.map(a => (
                 <Svg key={a.id} source={agentSvg(W, a, at)} alt={`${a.description}: ${modelName(a.model)}, ${s.isFinished}`} width={W} height={66} />
+              ))}
+            {!p.isDoneCollapsed &&
+              finishedCmds.map(c => (
+                <Svg key={`cmd-${c.id}`} source={commandSvg(W, c, cmdAt)} alt={commandAlt(c, cmdAt)} width={W} height={CMD_H} />
               ))}
             {planned.length > 0 && section('h-plan', `${s.planned} · ${planned.length}`)}
             {planned.map(pl => (
@@ -1681,6 +1893,22 @@ export const register: Register = (on, options) => {
       )
     }
 
+    // A shell command: its words, its state and its time, as text.
+    const cmdRow = (c: BgCommand) => (
+      <Box key={`cmd-${c.id}`} flexDirection="column" marginBottom={1}>
+        <Box flexDirection="row" gap={1}>
+          <Text color={commandColor(c)}>▸</Text>
+          <Text bold wrap="truncate-end">
+            {c.title || s.command}
+          </Text>
+        </Box>
+        <Text dimColor wrap="truncate-end">
+          {'  '}
+          <Text color={commandColor(c)}>{commandState(c)}</Text> · {fmtTime(commandElapsed(c, cmdAt))}
+        </Text>
+      </Box>
+    )
+
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between">
@@ -1710,8 +1938,11 @@ export const register: Register = (on, options) => {
             {isEmpty && <Text dimColor>{s.empty}</Text>}
             {running.length > 0 && <Text dimColor>{s.running} · {running.length}</Text>}
             {running.map(row)}
-            {finished.length > 0 && toggleDone}
+            {runningCmds.length > 0 && <Text dimColor>{s.commands} · {runningCmds.length}</Text>}
+            {runningCmds.map(cmdRow)}
+            {finishedCount > 0 && toggleDone}
             {!p.isDoneCollapsed && finished.map(row)}
+            {!p.isDoneCollapsed && finishedCmds.map(cmdRow)}
             {planned.length > 0 && <Text dimColor>{s.planned} · {planned.length}</Text>}
             {planned.map(pl => {
               const tier = pl.tier in TIER_COLOR ? pl.tier : 'other'

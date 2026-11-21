@@ -16,6 +16,9 @@ const items = [
   { content: 'Ship it', status: 'pending' },
 ]
 
+// What the shell tool answers in a test of background commands; null: the usual empty answer.
+const bash: { answer: (e: Record<string, unknown>) => unknown } = { answer: () => null }
+
 // `opened` collects the ids of the panes the mod opens.
 async function session($: Engine, on: On, env: Record<string, string> = {}, opened: string[] = []) {
   const clock = mock.clock(on, { now: Date.parse('2026-11-09T12:00:00Z') })
@@ -25,9 +28,14 @@ async function session($: Engine, on: On, env: Record<string, string> = {}, open
   on('tool.register', async () => ({ value: { tool: 'mcp__progress-desk__plan' } }) as never)
   on('session.start', async () => ({ cwd: '/repo' }) as never)
   let id = 0
-  on('tool.call', async (_, e) =>
-    ((e.tool as string) === 'TaskCreate' ? { result: { task: { id: String(++id) } } } : { result: {} }) as never,
-  )
+  bash.answer = () => null
+  on('tool.call', async (_, e) => {
+    // A test may answer a shell call itself (see the background commands below).
+    const answered = bash.answer(e as never)
+    if (answered) return answered as never
+
+    return ((e.tool as string) === 'TaskCreate' ? { result: { task: { id: String(++id) } } } : { result: {} }) as never
+  })
   on('agent.spawn', async () => ({ agentId: 'a1', model: 'claude-opus-5-5' }) as never)
   on('ui.open', async (_, e) => {
     opened.push(e.id)
@@ -767,4 +775,330 @@ test('in Hebrew the card is mirrored and its words are in Hebrew', { options: { 
   const card = handed().panel!.rows.find(row => row.press)!
   expect(card.svg).toContain('שלב 2 מתוך 4: בדיקה')
   expect(card.svg).toContain('direction="rtl"')
+})
+
+// --- Shell commands in the background -------------------------------------------------------------------------
+
+// Claude Code's answer to a shell call it moved to the background, and the file it writes the output to.
+const taskDir = 'C:\\Users\\juliu\\AppData\\Local\\Temp\\claude\\proj\\sess\\tasks\\'
+const backgroundAnswer = (id: string) => ({
+  result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: id },
+  text: `Command running in background with ID: ${id}. Output is being written to: ${taskDir}${id}.output. You will be notified when it completes — do not poll that file or sleep while waiting.`,
+})
+
+// The task files, as Claude Code writes them: `set` replaces a file's text. `reads` notes each read of a file's end.
+function taskFiles(on: On) {
+  const files = new Map<string, string>()
+  const reads: { path: string; length: number | undefined }[] = []
+  const bytes = (text: string) => new TextEncoder().encode(text)
+  on('fs.stat', async (_, e) => {
+    const text = files.get(e.path)
+    if (text === undefined) throw new Error('ENOENT')
+
+    return { value: { kind: 'file', size: bytes(text).length, mtimeMs: 0, isLink: false } } as never
+  })
+  const presses: { n: number; id: string }[] = []
+  on('fs.read', async (_, e) => {
+    if (e.path.replace(/\\/g, '/').endsWith('/presses/progress-desk.json')) return { value: JSON.stringify({ presses }) } as never
+    const text = files.get(e.path)
+    if (text === undefined) throw new Error('ENOENT')
+    reads.push({ path: e.path, length: e.length })
+    const all = bytes(text)
+    const from = e.offset ?? 0
+
+    return { value: new TextDecoder().decode(all.slice(from, e.length === undefined ? undefined : from + e.length)) } as never
+  })
+
+  return { set: (id: string, text: string) => files.set(`${taskDir}${id}.output`, text), reads, press: (id: string) => presses.push({ n: presses.length + 1, id }) }
+}
+
+const BG = { description: 'Run the app test in the background', command: 'npm run test:app', run_in_background: true }
+
+test('a background command gets a card, and the exit line of its file ends it as Done', async ($, on) => {
+  const handed = folder(on)
+  const files = taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  // A call that runs in the background gets Claude Code's answer; one that runs in front gets its own output.
+  const id = 'app-test'
+  bash.answer = e => (e.tool === 'Bash' ? (e.run_in_background === true ? backgroundAnswer(id) : { result: { stdout: 'ok' }, text: 'ok' }) : null)
+  expect(backgroundAnswer(id).text).toContain(taskDir + id + '.output')
+
+  // Nothing runs: no head, no card.
+  await clock.advance(1000)
+  expect(handed().panel).toBeUndefined()
+
+  // The call that moved to the background gives the card, and opens the panel once, as a subagent does.
+  files.set(id, 'starting\n')
+  await $.tool.call({ tool: 'Bash', ...BG } as never)
+  await clock.advance(1000)
+  let side = handed().panel!
+  expect(side.rows.map(row => row.text ?? row.alt)).toEqual([
+    '≈$0.00, 0 tokens, 0:00',
+    'No subagents yet.',
+    'Background commands · 1',
+    'Run the app test in the background: Running, 0:01',
+  ])
+  const card = side.rows[3]!
+  expect(card.width).toBe(440)
+  expect(card.height).toBe(46)
+  expect(card.svg).toContain('>Run the app test in the background<')
+  expect(card.svg).toContain('>Running<')
+  // The usual working mark, and the time since it started; Le Fluff is always dark.
+  expect(card.svg).toContain('class="live"')
+  expect(card.svg).toContain('>0:01<')
+  expect(card.svg).not.toContain('prefers-color-scheme: dark')
+  await clock.advance(3000)
+  expect(handed().panel!.rows[3]!.svg).toContain('>0:04<')
+
+  // The exit line, written last by Claude Code, ends it: Done. The card moves under Finished.
+  files.set(id, 'starting\n12/12 passed\n\n[exited with code 0]\n')
+  await clock.advance(1000)
+  side = handed().panel!
+  expect(side.rows.map(row => row.text ?? row.button?.label ?? row.alt)).toEqual([
+    '≈$0.00, 0 tokens, 0:00',
+    'No subagents yet.',
+    '▾ Finished · 1',
+    'Run the app test in the background: Done, 0:05',
+  ])
+  expect(side.rows[3]!.svg).toContain('>Done<')
+  expect(side.rows[3]!.svg).toContain('stroke="#3B9C5F"')
+  expect(side.rows[3]!.svg).not.toContain('class="live"')
+  // Its clock stands still.
+  await clock.advance(5000)
+  expect(handed().panel!.rows[3]!.alt).toBe('Run the app test in the background: Done, 0:05')
+
+  // The Finished head folds it away, as it does a finished subagent, and brings it back.
+  files.press('done')
+  await clock.advance(500)
+  expect(handed().panel!.rows.map(row => row.text ?? row.button?.label ?? row.alt)).toEqual(['≈$0.00, 0 tokens, 0:00', 'No subagents yet.', '▸ Finished · 1'])
+  files.press('done')
+  await clock.advance(500)
+  expect(handed().panel!.rows.length).toBe(4)
+})
+
+test('a failed command shows its exit code, a stopped one shows Stopped, and a foreground command has no card', async ($, on) => {
+  const handed = folder(on)
+  const files = taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  bash.answer = e =>
+    e.tool === 'PowerShell' || e.tool === 'Bash'
+      ? e.run_in_background === true
+        ? backgroundAnswer(String(e.command))
+        : { result: { stdout: 'Command running in background with ID: fake. Output is being written to: x.output' }, text: 'ok\nCommand running in background with ID: fake. Output is being written to: x.output' }
+      : null
+
+  // Running in front: no card, whatever it prints.
+  await $.tool.call({ tool: 'Bash', command: 'cat log', description: 'Read a log' } as never)
+  await $.tool.call({ tool: 'PowerShell', command: 'Get-Content log' } as never)
+  // A subagent's own background command stays off the panel.
+  files.set('sub', '')
+  await $.tool.call({ tool: 'Bash', command: 'sub', run_in_background: true, agentId: 'a9' } as never)
+  await clock.advance(1000)
+  expect(handed().panel).toBeUndefined()
+
+  // Two commands in the background: one with no words of its own (the start of the command shows), one fails, one is killed.
+  files.set('one', 'x\n')
+  files.set('two', 'x\n')
+  files.set('three', 'x\n')
+  await $.tool.call({ tool: 'PowerShell', command: 'one', run_in_background: true } as never)
+  await $.tool.call({ tool: 'Bash', command: 'two', description: 'Build it', run_in_background: true } as never)
+  await $.tool.call({ tool: 'Bash', command: 'three', description: 'Wait for CI', run_in_background: true } as never)
+  await clock.advance(1000)
+  let rows = handed().panel!.rows.map(row => row.text ?? row.button?.label ?? row.alt)
+  expect(rows).toEqual([
+    '≈$0.00, 0 tokens, 0:00',
+    'No subagents yet.',
+    'Background commands · 3',
+    'Wait for CI: Running, 0:01',
+    'Build it: Running, 0:01',
+    'one: Running, 0:01',
+  ])
+
+  files.set('two', 'x\nerror: boom\n[exited with code 2]\n')
+  files.set('three', 'x\n[killed]\n')
+  await clock.advance(1000)
+  const side = handed().panel!
+  rows = side.rows.map(row => row.text ?? row.button?.label ?? row.alt)
+  expect(rows).toEqual([
+    '≈$0.00, 0 tokens, 0:00',
+    'No subagents yet.',
+    'Background commands · 1',
+    'one: Running, 0:02',
+    '▾ Finished · 2',
+    'Wait for CI: Stopped, 0:02',
+    'Build it: Failed, exit code 2, 0:02',
+  ])
+  const failed = side.rows[6]!
+  expect(failed.svg).toContain('>Failed, exit code 2<')
+  expect(failed.svg).toContain('stroke="#D0453F"')
+  expect(side.rows[5]!.svg).toContain('>Stopped<')
+  expect(side.rows[5]!.svg).not.toContain('class="live"')
+})
+
+test('TaskStop ends a command at once, and a command that was already over is left as it was', async ($, on) => {
+  const handed = folder(on)
+  const files = taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1' })
+  bash.answer = e => (e.tool === 'Bash' ? backgroundAnswer(String(e.command)) : null)
+  files.set('a', 'x\n')
+  files.set('b', 'x\n[exited with code 0]\n')
+  await $.tool.call({ tool: 'Bash', command: 'a', description: 'Serve', run_in_background: true } as never)
+  await $.tool.call({ tool: 'Bash', command: 'b', description: 'Quick', run_in_background: true } as never)
+  await clock.advance(1000)
+  expect(handed().panel!.rows.map(row => row.text ?? row.button?.label ?? row.alt)).toEqual([
+    '≈$0.00, 0 tokens, 0:00',
+    'No subagents yet.',
+    'Background commands · 1',
+    'Serve: Running, 0:01',
+    '▾ Finished · 1',
+    'Quick: Done, 0:01',
+  ])
+  await $.tool.call({ tool: 'TaskStop', task_id: 'a' } as never)
+  await clock.advance(1000)
+  const rows = handed().panel!.rows.map(row => row.text ?? row.button?.label ?? row.alt)
+  expect(rows.slice(2)).toEqual(['▾ Finished · 2', 'Quick: Done, 0:01', 'Serve: Stopped, 0:01'])
+})
+
+test('only the end of the file is read, and only when it grew', async ($, on) => {
+  const files = taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1' })
+  bash.answer = e => (e.tool === 'Bash' ? backgroundAnswer('big') : null)
+  // A test log of 3 MB.
+  files.set('big', 'line of a long test log\n'.repeat(130_000))
+  await $.tool.call({ tool: 'Bash', command: 'big', run_in_background: true } as never)
+  await clock.advance(10_000)
+  // One look, of at most 256 bytes; the size did not change, so no more.
+  expect(files.reads.length).toBe(1)
+  expect(files.reads[0]!.length).toBeLessThanOrEqual(256)
+  files.set('big', 'line of a long test log\n'.repeat(130_000) + 'more\n')
+  await clock.advance(2000)
+  expect(files.reads.length).toBe(2)
+})
+
+test('a command whose file never gets an end stops being shown as running after 12 hours', { timeoutMs: 170_000 }, async ($, on) => {
+  on('ui.panes', async () => ({ value: [] }) as never)
+  const clock = await session($, on)
+  bash.answer = e => (e.tool === 'Bash' ? backgroundAnswer('lost') : null)
+  const texts = async () => {
+    const ui = await $.ui.mount({
+      plugin: 'progress-desk',
+      surface: 'terminal',
+      component: 'Pane',
+      requestId: 'desk-agents',
+      props: { title: 'Agents', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+    } as never)
+    const found = (await ui.findAll({ type: 'Text' })).map(one => one.text ?? '')
+    await ui.unmount()
+
+    return found
+  }
+  // Its file is not there at all.
+  await $.tool.call({ tool: 'Bash', command: 'lost', description: 'Lost one', run_in_background: true } as never)
+  await clock.advance(60_000)
+  expect(await texts()).toContain('  Running · 1:00')
+  // The clock does not move more than 10,000 seconds at a time.
+  for (let i = 0; i < 5; i++) await clock.advance(9000 * 1000)
+  const found = await texts()
+  expect(found).toContain('  Stopped · 12:00:01')
+  expect(found.some(t => t.startsWith('Background commands'))).toBe(false)
+})
+
+test('the answer as plain text is enough, and a foreground answer that only starts like it is not', async ($, on) => {
+  const handed = folder(on)
+  const files = taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1' })
+  bash.answer = e => {
+    if (e.tool !== 'Bash') return null
+
+    return e.run_in_background === true
+      ? { result: backgroundAnswer('txt').text }
+      : { result: { stdout: 'The log said: Command running in background with ID: z9. Output is being written to: C:\\z9.output' } }
+  }
+  files.set('txt', 'x\n')
+  await $.tool.call({ tool: 'Bash', command: 'a', run_in_background: true } as never)
+  await $.tool.call({ tool: 'Bash', command: 'b' } as never)
+  await clock.advance(1000)
+  // No words of its own: the start of the command shows. The call that ran in front has no card.
+  expect(handed().panel!.rows.map(row => row.text ?? row.alt)).toEqual(['≈$0.00, 0 tokens, 0:00', 'No subagents yet.', 'Background commands · 1', 'a: Running, 0:01'])
+})
+
+test('with the panel set to never, a command opens no panel; with /desk its card shows', { options: { autoOpen: 'never' } }, async ($, on) => {
+  const handed = folder(on)
+  const files = taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1' })
+  bash.answer = e => (e.tool === 'Bash' ? backgroundAnswer('n1') : null)
+  files.set('n1', 'x\n')
+  await $.tool.call({ tool: 'Bash', command: 'a', description: 'Wait', run_in_background: true } as never)
+  await clock.advance(1000)
+  expect(handed().panel).toBeUndefined()
+  await desk($)
+  expect(handed().panel!.rows.map(row => row.text ?? row.alt)).toContain('Wait: Running, 0:01')
+})
+
+test('outside Le Fluff the pane draws the commands, on the desktop and in the terminal, and the files are read as well', async ($, on) => {
+  const files = taskFiles(on)
+  on('ui.panes', async () => ({ value: [] }) as never)
+  const opened: string[] = []
+  const clock = await session($, on, {}, opened)
+  bash.answer = e => (e.tool === 'Bash' ? backgroundAnswer(String(e.command)) : null)
+  files.set('t1', 'x\n')
+  files.set('t2', 'x\n')
+  const props = { title: 'Agents', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} }
+  const mount = (surface: 'terminal' | 'desktop') =>
+    $.ui.mount({ plugin: 'progress-desk', surface, component: 'Pane', requestId: 'desk-agents', props } as never)
+  const texts = async (surface: 'terminal' | 'desktop') => {
+    const ui = await mount(surface)
+    const found = (await ui.findAll({ type: 'Text' })).map(one => one.text ?? '')
+    const svgs = (await ui.findAll({ type: 'Svg' })).length
+    const buttons = (await ui.findAll({ type: 'Button' })).map(one => one.text ?? '')
+    await ui.unmount()
+
+    return { found, svgs, buttons }
+  }
+
+  // With no command the pane is as before.
+  const before = await texts('desktop')
+  expect(before.found.some(t => t.startsWith('Background commands'))).toBe(false)
+
+  await $.tool.call({ tool: 'Bash', command: 't1', description: 'Run the tests', run_in_background: true } as never)
+  await $.tool.call({ tool: 'Bash', command: 't2', description: 'Build the app', run_in_background: true } as never)
+  // The first command opens the pane, once.
+  expect(opened).toEqual(['desk-agents'])
+  await clock.advance(2000)
+  const desktop = await texts('desktop')
+  expect(desktop.found).toContain('Background commands · 2')
+  // One drawing for each card, beside the others.
+  expect(desktop.svgs).toBe(before.svgs + 2)
+  const term = await texts('terminal')
+  expect(term.found).toContain('Background commands · 2')
+  expect(term.found.some(t => t.includes('Run the tests'))).toBe(true)
+  expect(term.found.some(t => t.includes('Running'))).toBe(true)
+
+  files.set('t1', 'x\n[exited with code 1]\n')
+  await clock.advance(1000)
+  const after = await texts('terminal')
+  expect(after.found).toContain('Background commands · 1')
+  expect(after.found.some(t => t.includes('Failed, exit code 1'))).toBe(true)
+  expect(after.buttons).toContain('▾ Finished · 1')
+})
+
+test('in Hebrew the cards are mirrored and their words are in Hebrew', { options: { language: 'he' } }, async ($, on) => {
+  const handed = folder(on)
+  const files = taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1' })
+  bash.answer = e => (e.tool === 'Bash' ? backgroundAnswer(String(e.command)) : null)
+  files.set('h1', 'x\n')
+  files.set('h2', 'x\n[exited with code 3]\n')
+  await $.tool.call({ tool: 'Bash', command: 'h1', description: 'בדיקה ברקע', run_in_background: true } as never)
+  await $.tool.call({ tool: 'Bash', command: 'h2', description: 'בנייה', run_in_background: true } as never)
+  await clock.advance(1000)
+  const rows = handed().panel!.rows
+  expect(rows.map(row => row.text ?? row.button?.label ?? row.alt)).toContain('פקודות ברקע · 1')
+  const running = rows.find(row => row.alt?.startsWith('בדיקה ברקע'))!
+  expect(running.svg).toContain('>פועלת<')
+  expect(running.svg).toContain('direction="rtl"')
+  // The little window moves to the right edge of the 440 pixels.
+  expect(running.svg).toContain('translate(411,9)')
+  const failed = rows.find(row => row.alt?.startsWith('בנייה'))!
+  expect(failed.alt).toContain('נכשלה, קוד יציאה 3')
 })
