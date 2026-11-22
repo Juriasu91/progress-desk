@@ -1101,6 +1101,11 @@ let leFluff: string | undefined
 let hasButtons = false
 // The band's width in terminal columns, as the terminal last drew it.
 let columns = 100
+// Le Fluff writes how wide a row of its band is into this file, its buttons included. The band also runs
+// under the Agents panel beside the terminal, so it is wider than the terminal while the panel is open.
+const BAND_WIDTH = 'band-width.json'
+// The room the count of agents and ✕ take after the drawing in Le Fluff, with their gaps.
+const BUTTONS_ROOM = 96
 let handed = ''
 // The number of the last opening, so the next one always gets a higher number.
 let lastShown = 0
@@ -1412,6 +1417,22 @@ async function answerPresses($: EngineInterface): Promise<void> {
   await handOver($)
 }
 
+/**
+ * How wide the row is drawn in Le Fluff: as wide as its band, less the room for the buttons. A Le Fluff
+ * that does not say how wide the band is gets the width of the terminal, as before.
+ */
+async function rowWidth($: EngineInterface): Promise<number> {
+  try {
+    const saved = JSON.parse(await $.fs.read(`${leFluff}/${BAND_WIDTH}`)) as { width?: unknown } | null
+    const width = saved?.width
+    if (typeof width === 'number' && Number.isFinite(width)) return Math.max(180, Math.min(4096 - BUTTONS_ROOM, Math.round(width) - BUTTONS_ROOM))
+  } catch {
+    // Not written yet, or an older Le Fluff.
+  }
+  // About 8.2 CSS px per column of Le Fluff's terminal; the count of agents stands after the drawing.
+  return Math.max(180, Math.min(1600, Math.round(columns * 8.2) - 48))
+}
+
 async function handOver($: EngineInterface): Promise<void> {
   if (!leFluff) return
   const f = await read($, flow)
@@ -1420,8 +1441,7 @@ async function handOver($: EngineInterface): Promise<void> {
     const list = await read($, agents)
     const crew = list.length + plannedOf(f, list).length
     const isWorking = list.some(a => a.status === 'running') || (!f.isFinished && f.running > 0)
-    // About 8.2 CSS px per column of Le Fluff's terminal; the count of agents stands after the drawing.
-    const W = Math.max(180, Math.min(1600, Math.round(columns * 8.2) - 48))
+    const W = await rowWidth($)
     rows.push({
       svg: alwaysDark(rowSvg(f, W, isWorking)),
       width: W,

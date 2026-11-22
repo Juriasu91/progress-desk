@@ -122,6 +122,48 @@ test('inside Le Fluff the bar is handed over as a drawing, and the terminal draw
   expect(band().rows[0]!.alt).toContain('Done')
 })
 
+test('inside Le Fluff the bar is as wide as the band Le Fluff measured, less its buttons', async ($, on) => {
+  const written: { path: string; text: string }[] = []
+  on('fs.write', async (_, e) => {
+    if (e.path.replace(/\\/g, '/').endsWith('/progress-desk.json')) written.push({ path: e.path, text: e.text })
+
+    return { value: undefined } as never
+  })
+  // What Le Fluff wrote into band-width.json, or null when it wrote nothing.
+  let measured: string | null = null
+  on('fs.read', async (_, e) => {
+    if (!e.path.replace(/\\/g, '/').endsWith('/band-width.json') || measured === null) throw new Error('ENOENT')
+
+    return { value: measured } as never
+  })
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  const width = () => (JSON.parse(written.at(-1)!.text) as { rows: { width: number; svg: string }[] }).rows[0]!
+
+  await $.tool.call({ tool: LIST, items } as never)
+  await clock.advance(1000)
+  // Not measured yet: as wide as the terminal's 100 columns.
+  expect(width().width).toBe(772)
+  // The Agents panel stands beside the terminal, and the band runs under both.
+  measured = JSON.stringify({ width: 1480 })
+  await clock.advance(1000)
+  expect(width().width).toBe(1384)
+  expect(width().svg).toContain('width="1384"')
+  // A narrow band still leaves the title its room, and a band never makes a row wider than Le Fluff shows.
+  measured = JSON.stringify({ width: 120 })
+  await clock.advance(1000)
+  expect(width().width).toBe(180)
+  measured = JSON.stringify({ width: 9000 })
+  await clock.advance(1000)
+  expect(width().width).toBe(4000)
+  // A file that is not a width counts as none.
+  measured = '{"width": "wide"}'
+  await clock.advance(1000)
+  expect(width().width).toBe(772)
+  measured = '{"wid'
+  await clock.advance(1000)
+  expect(width().width).toBe(772)
+})
+
 type SideRow = { svg?: string; width?: number; height?: number; alt?: string; text?: string; button?: { id: string; label: string }; press?: string }
 type Handed = {
   order: number
