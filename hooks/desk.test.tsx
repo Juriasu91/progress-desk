@@ -19,13 +19,20 @@ const items = [
 // What the shell tool answers in a test of background commands; null: the usual empty answer.
 const bash: { answer: (e: Record<string, unknown>) => unknown } = { answer: () => null }
 
+// The tools the mod registered, with their descriptions.
+const registered: { name?: string; description?: string }[] = []
+
 // `opened` collects the ids of the panes the mod opens.
 async function session($: Engine, on: On, env: Record<string, string> = {}, opened: string[] = []) {
   const clock = mock.clock(on, { now: Date.parse('2026-11-09T12:00:00Z') })
   mock.env(on, { LANG: 'en_US.UTF-8', ...env })
   on('settings.read', async () => ({ value: {} }) as never)
   on('command.register', async () => ({ value: { command: 'desk' } }) as never)
-  on('tool.register', async () => ({ value: { tool: 'mcp__progress-desk__plan' } }) as never)
+  on('tool.register', async (_, e) => {
+    registered.push(e as never)
+
+    return { value: { tool: 'mcp__progress-desk__plan' } } as never
+  })
   on('session.start', async () => ({ cwd: '/repo' }) as never)
   let id = 0
   bash.answer = () => null
@@ -37,6 +44,8 @@ async function session($: Engine, on: On, env: Record<string, string> = {}, open
     return ((e.tool as string) === 'TaskCreate' ? { result: { task: { id: String(++id) } } } : { result: {} }) as never
   })
   on('agent.spawn', async () => ({ agentId: 'a1', model: 'claude-opus-5-5' }) as never)
+  on('prompt.submit', async (_, e) => ({ text: e.text }) as never)
+  on('turn.start', async (_, e) => ({ turnId: e.turnId }) as never)
   on('ui.open', async (_, e) => {
     opened.push(e.id)
 
@@ -637,6 +646,141 @@ test('TaskCreate and TaskUpdate drive the bar', async ($, on) => {
   const shown = await bar($)
   expect(shown).toContain('Tasks 1/2')
   expect(shown).toContain('Second')
+})
+
+// A message as it reaches the chat: submitted, then its turn starts. `origin` says who sent it.
+let turns = 0
+async function message($: Engine, text: string, origin: Record<string, unknown> = { kind: 'composer' }, extra: Record<string, unknown> = {}) {
+  await $.prompt.submit({ text, origin, wait: false, ...extra } as never)
+  await $.turn.start({ text, turnId: `t${++turns}` } as never)
+}
+
+const finished = [
+  { text: 'Find the cause', status: 'completed' },
+  { text: 'Tell the user', status: 'completed' },
+]
+const open = [
+  { text: 'Find the cause', status: 'completed' },
+  { text: 'Tell the user', status: 'in_progress' },
+]
+
+test('a new message from the person takes the old list off the bar, finished or not, and the next list brings the bar back', async ($, on) => {
+  await session($, on)
+  const plan = (steps: unknown[]) => $.tool.call({ tool: 'mcp__progress-desk__plan', steps } as never)
+
+  await plan(finished)
+  expect(await bar($)).toContain('Done')
+  await message($, 'make the tabs blue')
+  expect(await bar($)).toBe('engine')
+
+  await plan(open)
+  expect(await bar($)).toContain('Tell the user')
+  // Also from the phone, through Remote Control.
+  await message($, 'and the buttons too', { kind: 'bridge' })
+  expect(await bar($)).toBe('engine')
+
+  await plan([{ text: 'Make the tabs blue', status: 'in_progress' }, { text: 'Tell the user', status: 'pending' }])
+  const shown = await bar($)
+  expect(shown).toContain('Make the tabs blue')
+  expect(shown).toContain('Tasks 0/2')
+})
+
+test('a finished background job, a message from another session, a slash command and a subagent keep the list', async ($, on) => {
+  await session($, on)
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open } as never)
+
+  await message($, '<task-notification>the app test ended</task-notification>', { kind: 'task-notification' })
+  expect(await bar($)).toContain('Tell the user')
+  await message($, 'a note from another chat', { kind: 'peer' })
+  expect(await bar($)).toContain('Tell the user')
+  // A slash command that starts no turn, and a compact, which goes on with the same work.
+  await $.prompt.submit({ text: '/desk', origin: { kind: 'composer' }, wait: false, command: { name: 'desk', args: '' } } as never)
+  expect(await bar($)).toContain('Tell the user')
+  await message($, '/compact', { kind: 'composer' }, { command: { name: 'compact', args: '' } })
+  expect(await bar($)).toContain('Tell the user')
+  // A prompt the person does not see as typed.
+  await message($, 'hidden', { kind: 'composer' }, { isMeta: true })
+  expect(await bar($)).toContain('Tell the user')
+  // A subagent's turn, and a continuation, which starts with no message.
+  await $.prompt.submit({ text: 'go on', origin: { kind: 'composer' }, wait: false } as never)
+  await $.turn.start({ text: 'look', turnId: 'sub', agentId: 'a1' } as never)
+  await $.turn.start({ text: '', turnId: 'more' } as never)
+  expect(await bar($)).toContain('Tell the user')
+  // The message's own turn then takes the list off.
+  await $.turn.start({ text: 'go on', turnId: 'main' } as never)
+  expect(await bar($)).toBe('engine')
+})
+
+test('a message typed while the chat works keeps the list while the running turn takes it in, and takes it off when it starts a turn of its own', async ($, on) => {
+  await session($, on)
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open } as never)
+  await $.prompt.submit({ text: 'also check the menu', origin: { kind: 'composer' }, wait: false, turnId: 'running' } as never)
+  expect(await bar($)).toContain('Tell the user')
+  await $.turn.start({ text: 'also check the menu', turnId: 'next' } as never)
+  expect(await bar($)).toBe('engine')
+})
+
+test('after a new message TaskCreate starts a new list, and a change to the old list brings it back', async ($, on) => {
+  await session($, on)
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Old one', description: 'x' } as never)
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Old two', description: 'x' } as never)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'in_progress' } as never)
+  await message($, 'something new')
+  expect(await bar($)).toBe('engine')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'New one', description: 'x' } as never)
+  let shown = await bar($)
+  expect(shown).toContain('Tasks 0/1')
+  expect(shown).toContain('New one')
+
+  // The chat carries the old list on instead: it comes back.
+  await message($, 'no, finish the old one')
+  await $.tool.call({ tool: LIST, items } as never)
+  await message($, 'go on')
+  await $.tool.call({ tool: LIST, advance: true } as never)
+  shown = await bar($)
+  expect(shown).toContain('Tasks 1/4')
+  expect(shown).toContain('Write the fix')
+  // Wrapping up a list that is off the bar does not bring it back.
+  await message($, 'thanks')
+  await $.tool.call({ tool: 'mcp__ccd_turn__wrap_up', recap: 'done' } as never)
+  expect(await bar($)).toBe('engine')
+})
+
+test('inside Le Fluff a finished list stays until a new message, which hands over an empty band at once', async ($, on) => {
+  const written: { path: string; text: string }[] = []
+  on('fs.write', async (_, e) => {
+    if (e.path.replace(/\\/g, '/').endsWith('/progress-desk.json')) written.push({ path: e.path, text: e.text })
+
+    return { value: undefined } as never
+  })
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  const band = () => JSON.parse(written.at(-1)!.text) as { rows: { alt: string }[] }
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: finished } as never)
+  await clock.advance(21_000)
+  expect(band().rows[0]!.alt).toContain('Done')
+  // No look of the clock in between: the band is written at the message.
+  await message($, 'next thing')
+  expect(band().rows).toEqual([])
+})
+
+test('/clear starts with an empty bar, and the list of the conversation before is gone; an exit leaves it', async ($, on) => {
+  on('session.end', async (_, e) => ({ sessionId: e.sessionId }) as never)
+  await session($, on)
+  await $.tool.call({ tool: LIST, items } as never)
+  expect(await bar($)).toContain('Tasks 0/4')
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 's0', resume: { id: 's0' } } as never)
+  expect(await bar($)).toContain('Tasks 0/4')
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } } as never)
+  expect(await bar($)).toBe('engine')
+  await $.tool.call({ tool: LIST, advance: true } as never)
+  expect(await bar($)).toBe('engine')
+})
+
+test("the plan tool's description asks for the list first", async ($, on) => {
+  await session($, on)
+  const said = registered.filter(one => one.name === 'plan').at(-1)?.description ?? ''
+  expect(said).toContain('A new message from the user clears the bar')
+  expect(said).toContain('call this first, before your other tool calls')
 })
 
 test("a subagent's own list stays off the bar, and the panel shows what it is doing", async ($, on) => {

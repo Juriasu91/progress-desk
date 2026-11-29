@@ -214,6 +214,12 @@ let turnCalls = 0
 let isListSeen = false
 let isNudged = false
 
+// A message from a person starts a new task, so the list of the one before leaves the bar when its turn
+// starts, and the bar comes back with the list for this one. A finished background job, a message from
+// another session and a slash command that starts no turn keep the list: they carry on the same work.
+const PERSON = new Set(['composer', 'bridge', 'channel', 'slack-ping'])
+let isNewTask = false
+
 const oneLine = (v: unknown): string => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '')
 const statusOf = (v: unknown): PlanStatus => (v === 'in_progress' || v === 'completed' ? v : 'pending')
 
@@ -245,12 +251,12 @@ const fromPlanCall = (prev: PlanStep[], args: Args): PlanStep[] | null => {
   return steps
 }
 
-const fromTaskUpdate = (prev: PlanStep[], args: Args): PlanStep[] | null => {
+const fromTaskUpdate = (prev: PlanStep[], args: Args, isHidden: boolean): PlanStep[] | null => {
   const id = oneLine(args.taskId)
   const at = prev.findIndex(step => step.id === id)
   if (args.status === 'deleted') return at >= 0 ? prev.filter((_, i) => i !== at) : null
   const subject = oneLine(args.subject)
-  if (at < 0) return subject ? [...unfinished(prev), { text: subject, status: statusOf(args.status), id }] : null
+  if (at < 0) return subject ? [...kept(prev, isHidden), { text: subject, status: statusOf(args.status), id }] : null
   return prev.map((step, i) =>
     i === at
       ? { ...step, ...(subject ? { text: subject } : {}), ...(args.status ? { status: statusOf(args.status) } : {}) }
@@ -261,20 +267,25 @@ const fromTaskUpdate = (prev: PlanStep[], args: Args): PlanStep[] | null => {
 // A finished list is over: the next task starts a new one.
 const unfinished = (steps: PlanStep[]): PlanStep[] => (steps.every(step => step.status === 'completed') ? [] : steps)
 
-// The new list after a list tool's call, or null when the call changes nothing.
-const nextSteps = (tool: string, prev: PlanStep[], args: Args, result: unknown): PlanStep[] | null => {
+// What a new step is added to: nothing while the bar is off, as after a new message, so it starts a new list.
+const kept = (steps: PlanStep[], isHidden: boolean): PlanStep[] => (isHidden ? [] : unfinished(steps))
+
+// The new list after a list tool's call, or null when the call changes nothing. While the bar is off, a change
+// to a step of the old list brings that list back, and a new step starts a new one.
+const nextSteps = (tool: string, prev: PlanStep[], args: Args, result: unknown, isHidden = false): PlanStep[] | null => {
   if (tool === OWN_TOOL) {
     if (!Array.isArray(args.steps)) return null
     return fromItems(args.steps.map(step => ({ content: (step as Args)?.text, status: (step as Args)?.status })))
   }
   if (tool === PLAN_TOOL) return fromPlanCall(prev, args)
-  if (tool === WRAP_TOOL) return prev.length ? prev.map(step => ({ ...step, status: 'completed' })) : null
+  // Wrapping up a list that is off the bar does not bring it back.
+  if (tool === WRAP_TOOL) return prev.length && !isHidden ? prev.map(step => ({ ...step, status: 'completed' })) : null
   if (tool === 'TodoWrite') return Array.isArray(args.todos) ? fromItems(args.todos) : null
-  if (tool === 'TaskUpdate') return fromTaskUpdate(prev, args)
+  if (tool === 'TaskUpdate') return fromTaskUpdate(prev, args, isHidden)
   const text = oneLine(args.subject)
   if (!text) return null
   const id = (result as { task?: { id?: unknown } } | undefined)?.task?.id
-  return [...unfinished(prev), { text, status: 'pending', ...(typeof id === 'string' ? { id } : {}) }]
+  return [...kept(prev, isHidden), { text, status: 'pending', ...(typeof id === 'string' ? { id } : {}) }]
 }
 
 const toFlow = (steps: PlanStep[]): Flow | null => {
@@ -307,6 +318,17 @@ async function applySteps($: EngineInterface, steps: PlanStep[]): Promise<void> 
       holdTimer = null
       void update($, flow, () => null)
     })
+  }
+}
+
+// The list leaves the bar; it is kept, so the chat can carry it on. Le Fluff's band is written at once.
+async function hideBar($: EngineInterface): Promise<void> {
+  holdTimer?.cancel()
+  holdTimer = null
+  await update($, flow, () => null)
+  if (leFluff) {
+    await handOver($)
+    await writeProgress($)
   }
 }
 
@@ -1598,8 +1620,9 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'plan',
       description:
-        'Draw your to-do list as the progress bar above the prompt. Send every step in order, each pending, in_progress or completed, ' +
-        'first when you start a task of 2 or more steps and again whenever a step finishes. Mark the last step completed before your final answer.',
+        'Draw your to-do list as the progress bar above the prompt. A new message from the user clears the bar, so when a message starts ' +
+        'work of 2 or more steps, call this first, before your other tool calls, with every step in order, each pending, in_progress or completed. ' +
+        'Call it again whenever a step finishes, and mark the last step completed before your final answer.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1720,7 +1743,7 @@ export const register: Register = (on, options) => {
     const ran = await next(e)
     const outcome = ran as { deny?: string; isError?: boolean; result?: unknown } | undefined
     if (outcome?.deny === undefined && !outcome?.isError) {
-      const steps = nextSteps(tool, await read($, plan), args, outcome?.result)
+      const steps = nextSteps(tool, await read($, plan), args, outcome?.result, (await read($, flow)) === null)
       if (steps) await applySteps($, steps)
     }
     return ran
@@ -1730,6 +1753,29 @@ export const register: Register = (on, options) => {
     turnCalls = 0
     isListSeen = false
     isNudged = false
+    // A compact goes on with the same work. A message typed while the chat works takes the list off when
+    // it starts a turn of its own; one the running turn takes in keeps it.
+    isNewTask = PERSON.has(e.origin?.kind) && !e.isMeta && e.command?.name !== 'compact'
+    return next(e)
+  })
+
+  on('turn.start', async ($, e, next) => {
+    // Only the main chat's turn that starts with a message; a continuation starts with none.
+    if (e.agentId === undefined && isNewTask && e.text !== '') {
+      isNewTask = false
+      await hideBar($)
+    }
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    // A /clear ends the conversation, and the process goes on with a new one: no list from the one before.
+    // No session.start comes for it.
+    if (e.reason === 'clear') {
+      isNewTask = false
+      await update($, plan, () => [])
+      await hideBar($)
+    }
     return next(e)
   })
 
