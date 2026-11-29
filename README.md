@@ -2,7 +2,7 @@
 
 A mod for Claude Code:
 
-- **Progress bar above the prompt** that follows the chat's to-do list, in every chat. A new message from you takes the old list off the bar, until the chat sends the list for that message. While the chat still works after its last step, the bar says Finishing; Done comes when its answer is done.
+- **Progress bar above the prompt** that follows the chat's to-do list, in every chat. A new message from you takes the old list off the bar, until the chat sends the list for that message. While the chat still works after its last step, the bar says Finishing; Done comes when its answer is done. In the desktop app the bar follows the desktop's own to-do list.
 - **Live agents panel** (`/desk`) showing what each subagent is doing, and a card for each shell command the chat runs in the background (running, done, failed with its exit code, or stopped).
 
 ## Install

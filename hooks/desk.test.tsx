@@ -866,6 +866,97 @@ test('in Hebrew Finishing has its own word', { options: { language: 'he' } }, as
   expect(await bar($)).toContain('לקראת סיום')
 })
 
+test('in the desktop app a message clears the bar too: it comes through the Agent SDK', async ($, on) => {
+  await session($, on)
+  await $.tool.call({ tool: LIST, items } as never)
+  expect(await bar($)).toContain('Tasks 0/4')
+  await message($, 'something new', { kind: 'sdk' })
+  expect(await bar($)).toBe('engine')
+})
+
+test('in the desktop app the mod offers no list tool of its own, the bar follows the desktop list, and no reminder names the missing tool', async ($, on) => {
+  const from = registered.length
+  await session($, on, { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
+  expect(registered.slice(from).some(one => one.name === 'plan')).toBe(false)
+  for (let i = 0; i < 3; i++) {
+    expect(((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)) as { context?: string[] }).context ?? []).toEqual([])
+  }
+  await $.tool.call({ tool: LIST, items } as never)
+  expect(await bar($)).toContain('Read the code')
+})
+
+test('in the terminal the list tool is offered as before', async ($, on) => {
+  const from = registered.length
+  await session($, on, { CLAUDE_CODE_ENTRYPOINT: 'cli' })
+  expect(registered.slice(from).some(one => one.name === 'plan')).toBe(true)
+})
+
+test("once a chat used the desktop's list, the mod's own list is refused, so the bar never flips between two lists", async ($, on) => {
+  await session($, on)
+  await $.tool.call({ tool: LIST, items } as never)
+  const said = (await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open } as never)) as { result?: unknown }
+  expect(String(said.result)).toContain('mcp__ccd_turn__update_plan')
+  const shown = await bar($)
+  expect(shown).toContain('Tasks 0/4')
+  expect(shown).toContain('Read the code')
+})
+
+test('a list with other steps and no new step done is drawn, and the chat is asked to keep its steps', async ($, on) => {
+  await session($, on)
+  const plan = async (steps: unknown[]) => String(((await $.tool.call({ tool: 'mcp__progress-desk__plan', steps } as never)) as { result?: unknown }).result)
+  const first = [
+    { text: 'Read the code', status: 'in_progress' },
+    { text: 'Fix it', status: 'pending' },
+    { text: 'Test it', status: 'pending' },
+  ]
+  expect(await plan(first)).toBe('Drawn: 0 of 3 steps done.')
+  // Merged into other steps, none done: the bar jumps.
+  const other = [
+    { text: 'Read and fix', status: 'in_progress' },
+    { text: 'Test it', status: 'pending' },
+  ]
+  const said = await plan(other)
+  expect(said).toContain('Drawn: 0 of 2 steps done.')
+  expect(said).toContain('Keep the same steps')
+  expect(await bar($)).toContain('Read and fix')
+  // A tick is no jump, and the same list again is none.
+  expect(await plan([{ text: 'Read and fix', status: 'completed' }, { text: 'Test it', status: 'in_progress' }])).toBe('Drawn: 1 of 2 steps done.')
+  expect(await plan([{ text: 'Read and fix', status: 'completed' }, { text: 'Test it', status: 'in_progress' }])).toBe('Drawn: 1 of 2 steps done.')
+  // A new list after a finished one, or after a new message, is a new task.
+  expect(await plan(finished)).toBe('Drawn: 2 of 2 steps done.')
+  expect(await plan(first)).toBe('Drawn: 0 of 3 steps done.')
+  await message($, 'something else')
+  expect(await plan(other)).toBe('Drawn: 0 of 2 steps done.')
+})
+
+test("the desktop's list gets the same ask when a whole new list has other steps and no new step done", async ($, on) => {
+  await session($, on)
+  const context = async (e: Record<string, unknown>) => (((await $.tool.call({ tool: LIST, ...e } as never)) as { context?: string[] }).context ?? []).join(' ')
+  expect(await context({ items })).toBe('')
+  expect(await context({ advance: true })).toBe('')
+  expect(await context({ items: [{ content: 'Look again', status: 'in_progress' }, { content: 'Ship it', status: 'pending' }] })).toContain('Keep the same steps')
+  expect(await bar($)).toContain('Look again')
+})
+
+test('a message typed while the chat works brings no reminder while its list is on the bar; a new turn starts the count over', async ($, on) => {
+  await session($, on)
+  const call = async () => ((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)) as { context?: string[] }).context ?? []
+  await message($, 'build it')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open } as never)
+  await $.prompt.submit({ text: 'also the menu', origin: { kind: 'composer' }, wait: false, turnId: 't-running' } as never)
+  for (let i = 0; i < 3; i++) expect(await call()).toEqual([])
+  // A turn of its own without a list gets the reminder on its second call.
+  await $.turn.start({ text: '', turnId: 't-next' } as never)
+  expect(await call()).toEqual([])
+  expect((await call()).join(' ')).toContain('mcp__progress-desk__plan')
+})
+
+test("the plan tool's description asks for the same steps", async ($, on) => {
+  await session($, on)
+  const said = registered.filter(one => one.name === 'plan').at(-1)?.description ?? ''
+  expect(said).toContain('with the same steps unless the plan really changed')
+})
+
 test("a subagent's own list stays off the bar, and the panel shows what it is doing", async ($, on) => {
   await session($, on)
   await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)

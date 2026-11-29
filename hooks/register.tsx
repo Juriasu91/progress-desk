@@ -220,8 +220,21 @@ let isNudged = false
 // A message from a person starts a new task, so the list of the one before leaves the bar when its turn
 // starts, and the bar comes back with the list for this one. A finished background job, a message from
 // another session and a slash command that starts no turn keep the list: they carry on the same work.
-const PERSON = new Set(['composer', 'bridge', 'channel', 'slack-ping'])
+// `sdk`: the desktop app, which hands over what the person typed through the Agent SDK.
+const PERSON = new Set(['composer', 'bridge', 'channel', 'slack-ping', 'sdk'])
 let isNewTask = false
+
+// The desktop app keeps its own to-do list (update_plan), and the bar follows that one there. A second list of the
+// mod's own beside it, worded differently, made the bar flip between the two. So in the desktop app the mod's
+// list tool is not offered, and once a chat used the desktop's list, the mod's is refused in it.
+let inDesktop = false
+let hasDesktopList = false
+const DESKTOP_ONLY = 'This chat keeps its to-do list with mcp__ccd_turn__update_plan, and the bar follows that one. Keep it there only.'
+
+// A list sent again with other steps but no new step done: the bar jumps to another list. The chat is asked to keep its steps.
+const REPLAN =
+  'Progress bar: these are other steps than in the list before, with no new step done, so the bar jumped to another list. ' +
+  'Keep the same steps from call to call; change them only when the plan really changed.'
 
 // Whether the main chat's turn runs now. A list with every step ticked says Finishing while it runs, and Done
 // once the turn is over, so Done never shows while the chat still works.
@@ -269,6 +282,15 @@ const fromTaskUpdate = (prev: PlanStep[], args: Args, isHidden: boolean): PlanSt
       ? { ...step, ...(subject ? { text: subject } : {}), ...(args.status ? { status: statusOf(args.status) } : {}) }
       : step,
   )
+}
+
+// Whether a whole list sent while another one is on the bar has other steps and no new step done. A list after a
+// finished one, or after the bar went off at a new message, is a new task, not a change.
+const isReplan = (before: Flow | null, prev: PlanStep[], steps: PlanStep[]): boolean => {
+  if (!before || before.isFinished || before.isFinishing) return false
+  const done = (list: PlanStep[]) => list.filter(step => step.status === 'completed').length
+  const words = (list: PlanStep[]) => list.map(step => step.text).join('\n')
+  return done(steps) <= done(prev) && words(steps) !== words(prev)
 }
 
 // A finished list is over: the next task starts a new one.
@@ -1628,12 +1650,14 @@ export const register: Register = (on, options) => {
     isNewTask = false
     isTurnOn = false
     lang = await detectLang($, options.language)
-    await $.tool.register({
+    inDesktop = (await $.env.get('CLAUDE_CODE_ENTRYPOINT').catch(() => undefined)) === 'claude-desktop'
+    hasDesktopList = false
+    if (!inDesktop) await $.tool.register({
       name: 'plan',
       description:
         'Draw your to-do list as the progress bar above the prompt. A new message from the user clears the bar, so when a message starts ' +
         'work of 2 or more steps, call this first, before your other tool calls, with every step in order, each pending, in_progress or completed. ' +
-        'Call it again whenever a step finishes, and mark the last step completed before your final answer.',
+        'Call it again whenever a step finishes, with the same steps unless the plan really changed, and mark the last step completed before your final answer.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1730,10 +1754,14 @@ export const register: Register = (on, options) => {
     }
     if (tool === OWN_TOOL) {
       isListSeen = true
-      const steps = nextSteps(tool, await read($, plan), args, undefined)
+      if (hasDesktopList) return { result: DESKTOP_ONLY } as never
+      const before = await read($, flow)
+      const prev = await read($, plan)
+      const steps = nextSteps(tool, prev, args, undefined)
       if (!steps) return { result: 'Not drawn: send steps as a list of { text, status }.' } as never
       await applySteps($, steps)
-      return { result: `Drawn: ${steps.filter(step => step.status === 'completed').length} of ${steps.length} steps done.` } as never
+      const drawn = `Drawn: ${steps.filter(step => step.status === 'completed').length} of ${steps.length} steps done.`
+      return { result: isReplan(before, prev, steps) ? `${drawn} ${REPLAN.replace('Progress bar: t', 'T')}` : drawn } as never
     }
     if (!LIST_TOOLS.has(tool)) {
       // Inside Le Fluff the chat that opened this one shows what it does now, in the same words as for a subagent.
@@ -1744,26 +1772,32 @@ export const register: Register = (on, options) => {
         if ((await trackCommand($, tool, args, passed)) && options.autoOpen !== 'never') await autoOpen($, 'any-agent').catch(() => undefined)
       } else if (tool === 'TaskStop') await stopCommands($, args, passed)
       turnCalls++
-      if (isListSeen || isNudged || turnCalls < NUDGE_AFTER || !passed || typeof passed !== 'object' || 'deny' in passed) return passed
+      if (isListSeen || isNudged || inDesktop || hasDesktopList || turnCalls < NUDGE_AFTER || !passed || typeof passed !== 'object' || 'deny' in passed) return passed
       isNudged = true
       const had = (passed as { context?: readonly string[] }).context ?? []
       return { ...passed, context: [...had, NUDGE] } as never
     }
 
     isListSeen = true
+    if (tool === PLAN_TOOL || tool === WRAP_TOOL) hasDesktopList = true
     const ran = await next(e)
     const outcome = ran as { deny?: string; isError?: boolean; result?: unknown } | undefined
     if (outcome?.deny === undefined && !outcome?.isError) {
-      const steps = nextSteps(tool, await read($, plan), args, outcome?.result, (await read($, flow)) === null)
+      const before = await read($, flow)
+      const prev = await read($, plan)
+      const steps = nextSteps(tool, prev, args, outcome?.result, before === null)
       if (steps) await applySteps($, steps)
+      // Only a whole list can jump; TaskCreate adds one step, and the desktop's changes tick steps off.
+      const isWhole = tool === 'TodoWrite' || (tool === PLAN_TOOL && Array.isArray(args.items))
+      if (steps && isWhole && isReplan(before, prev, steps) && ran && typeof ran === 'object') {
+        const had = (ran as { context?: readonly string[] }).context ?? []
+        return { ...ran, context: [...had, REPLAN] } as never
+      }
     }
     return ran
   })
 
   on('prompt.submit', async ($, e, next) => {
-    turnCalls = 0
-    isListSeen = false
-    isNudged = false
     // A compact goes on with the same work. A message typed while the chat works takes the list off when
     // it starts a turn of its own; one the running turn takes in keeps it.
     isNewTask = PERSON.has(e.origin?.kind) && !e.isMeta && e.command?.name !== 'compact'
@@ -1774,6 +1808,10 @@ export const register: Register = (on, options) => {
     // Only the main chat's turns.
     if (e.agentId !== undefined) return next(e)
     isTurnOn = true
+    // Each turn counts its own tool calls for the reminder; a message the running turn takes in does not start it over.
+    turnCalls = 0
+    isListSeen = false
+    isNudged = false
     // A turn that starts with a person's message; a continuation starts with none.
     if (isNewTask && e.text !== '') {
       isNewTask = false
