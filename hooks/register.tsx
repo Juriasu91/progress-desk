@@ -21,6 +21,14 @@ const MAX_TASKS = 200
 const MAX_TITLE = 120
 // How long a finished list stays on screen.
 const HOLD_MS = 20_000
+// The bar moves on inside the step in front with the time the chat works on it, against a guess: the average of the
+// steps done before in this list, or for a list's first step 75 seconds, the middle step time in the author's chats
+// (2026-11-29). It fills fast at first and slower once the step runs past the guess, up to 90% of the step; the rest
+// comes with the tick. Time in which the chat only waits for the person does not count.
+const STEP_GUESS_MS = 75_000
+const STEP_GUESS_MIN_MS = 10_000
+const STEP_CAP = 0.9
+const STEP_PACE = 1.5
 const ACCENT = '#8f8cf4'
 const DONE = '#5fbf8f'
 
@@ -240,6 +248,13 @@ const REPLAN =
 // once the turn is over, so Done never shows while the chat still works.
 let isTurnOn = false
 
+// The chat's working time in this process: it runs while a turn of the main chat, a background command or a
+// subagent runs. Counted at each turn's start and end and once a second (see workClock).
+let workedMs = 0
+let workTickAt = 0
+let isWorkingNow = false
+const workedAt = (at: number): number => workedMs + (isWorkingNow && workTickAt ? Math.max(0, at - workTickAt) : 0)
+
 const oneLine = (v: unknown): string => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '')
 const statusOf = (v: unknown): PlanStatus => (v === 'in_progress' || v === 'completed' ? v : 'pending')
 
@@ -334,12 +349,50 @@ const toFlow = (steps: PlanStep[]): Flow | null => {
   }
 }
 
+// The step clock of a list that was just sent: a new list starts it; a tick notes how long the ticked steps took,
+// and starts it again for the next step. A list from before a reload, whose clock this process never ran, starts over.
+const timeSteps = (before: Flow | null, f: Flow, worked: number): Flow => {
+  if (!before || before.isFinished || before.isFinishing || before.startedAt === undefined || before.startedAt > worked) {
+    return { ...f, startedAt: worked, stepsMs: [], guessMs: STEP_GUESS_MS }
+  }
+  let stepsMs = before.stepsMs ?? []
+  let startedAt = before.startedAt
+  const ticked = f.done - before.done
+  if (ticked > 0) {
+    const each = (worked - startedAt) / ticked
+    stepsMs = [...stepsMs, ...Array.from({ length: ticked }, () => each)].slice(-50)
+    startedAt = worked
+  } else if (ticked < 0) startedAt = worked
+  const guessMs = stepsMs.length ? Math.max(STEP_GUESS_MIN_MS, stepsMs.reduce((a, b) => a + b, 0) / stepsMs.length) : STEP_GUESS_MS
+  return { ...f, startedAt, stepsMs, guessMs }
+}
+
+// The flow as it is drawn now: how far the clock moved the step in front.
+const moving = (f: Flow, worked: number): Flow => {
+  if (f.isFinished || f.isFinishing || f.done >= f.total || f.startedAt === undefined || !f.guessMs) return f
+  const t = Math.max(0, worked - f.startedAt)
+  return { ...f, fill: Math.floor(STEP_CAP * (1 - Math.exp((-STEP_PACE * t) / f.guessMs)) * 100) / 100 }
+}
+
+// Counts the working time up to now, and notes whether the chat works from now on.
+async function workClock($: EngineInterface): Promise<void> {
+  const at = await $.clock.now()
+  if (isWorkingNow && workTickAt) workedMs += Math.max(0, at - workTickAt)
+  workTickAt = at
+  const isBusy = (await read($, agents)).some(a => a.status === 'running') || (await read($, commands)).some(c => c.status === 'running')
+  isWorkingNow = isTurnOn || isBusy
+}
+
 let holdTimer: { cancel: () => void } | null = null
 
 async function applySteps($: EngineInterface, steps: PlanStep[]): Promise<void> {
+  const before = await read($, flow)
+  const at = await $.clock.now()
   await update($, plan, () => steps)
-  const shown = toFlow(steps)
+  const counted = toFlow(steps)
+  const shown = counted && timeSteps(before, counted, workedAt(at))
   await update($, flow, () => shown)
+  await update($, now, () => at)
   holdTimer?.cancel()
   holdTimer = null
   // Inside a Le Fluff that draws this mod's buttons, a finished list stays until its ✕ is pressed there.
@@ -408,7 +461,7 @@ const label = (f: Flow): string => {
   return `${f.phase === 'review' ? s.review : s.tasks} ${count}`
 }
 
-const ratio = (f: Flow): number => (f.isFinished ? 1 : f.total ? f.done / f.total : 0)
+const ratio = (f: Flow): number => (f.isFinished || f.isFinishing ? 1 : f.total ? Math.min(f.total, f.done + (f.fill ?? 0)) / f.total : 0)
 
 // Deterministic noise so the dither does not shimmer between redraws.
 const noise = (x: number, y: number): number => {
@@ -1488,7 +1541,8 @@ async function rowWidth($: EngineInterface): Promise<number> {
 
 async function handOver($: EngineInterface): Promise<void> {
   if (!leFluff) return
-  const f = await read($, flow)
+  const stored = await read($, flow)
+  const f = stored && moving(stored, workedAt(await $.clock.now()))
   const rows: { svg: string; width: number; height: number; alt: string; tail: string; buttons: LeFluffButton[] }[] = []
   if (f !== null) {
     const list = await read($, agents)
@@ -1649,6 +1703,9 @@ export const register: Register = (on, options) => {
     const started = await next(e)
     isNewTask = false
     isTurnOn = false
+    workedMs = 0
+    workTickAt = 0
+    isWorkingNow = false
     lang = await detectLang($, options.language)
     inDesktop = (await $.env.get('CLAUDE_CODE_ENTRYPOINT').catch(() => undefined)) === 'claude-desktop'
     hasDesktopList = false
@@ -1689,9 +1746,12 @@ export const register: Register = (on, options) => {
       void (async () => {
         try {
           await watchCommands($)
+          await workClock($)
           const list = await read($, agents)
           const cmds = await read($, commands)
-          if (!list.some(a => a.status === 'running') && !cmds.some(c => c.status === 'running')) return
+          const f = await read($, flow)
+          const isMoving = isWorkingNow && !!f && !f.isFinished && !f.isFinishing && f.done < f.total
+          if (!isMoving && !list.some(a => a.status === 'running') && !cmds.some(c => c.status === 'running')) return
           const at = await $.clock.now()
           await update($, now, () => at)
         } catch {
@@ -1808,6 +1868,7 @@ export const register: Register = (on, options) => {
     // Only the main chat's turns.
     if (e.agentId !== undefined) return next(e)
     isTurnOn = true
+    await workClock($)
     // Each turn counts its own tool calls for the reminder; a message the running turn takes in does not start it over.
     turnCalls = 0
     isListSeen = false
@@ -1939,6 +2000,7 @@ export const register: Register = (on, options) => {
       await update($, now, () => at)
     } else {
       isTurnOn = false
+      await workClock($)
       // The main chat's answer is done: a list with every step ticked is Done now.
       if ((await read($, flow))?.isFinishing) await applySteps($, await read($, plan))
       // Nothing is going on now.
@@ -2163,8 +2225,10 @@ export const register: Register = (on, options) => {
       columns = e.props.bodyColumns || columns
       return next(e)
     }
-    const f = await read($, flow)
-    if (f === null || e.props.hasSurvey) return next(e)
+    const stored = await read($, flow)
+    if (stored === null || e.props.hasSurvey) return next(e)
+    // `now` is read, so the row is drawn again each second while the clock moves the bar.
+    const f = moving(stored, workedAt(Math.max(await read($, now), workTickAt)))
     // Draw this row with the other mods' bands beneath it. Claude Code's own placeholder ({ type: 'engine' }) is
     // never nested: the desktop drops a band that nests it.
     const drawn = await Promise.resolve(next(e)).catch(() => null)

@@ -24,6 +24,14 @@ export type Flow = {
   isFinished: boolean
   /** Every step is ticked, and the chat's turn still runs: the bar says Finishing until it ends. */
   isFinishing?: boolean
+  /** The chat's working time (ms, in this process) when the step in front started; the bar moves on from there. */
+  startedAt?: number
+  /** How long each step done in this list took, in working time (ms). */
+  stepsMs?: number[]
+  /** How long the step in front is guessed to take (ms). */
+  guessMs?: number
+  /** Only while drawn: the part of the step in front that the clock has filled, 0 to 0.9. */
+  fill?: number
   tasks: PlannedTask[]
 }
 

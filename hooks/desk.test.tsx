@@ -957,6 +957,99 @@ test("the plan tool's description asks for the same steps", async ($, on) => {
   expect(said).toContain('with the same steps unless the plan really changed')
 })
 
+// The percent the terminal's row shows.
+const percent = async ($: Engine) => Number(/(\d+)%/.exec(await bar($))?.[1] ?? NaN)
+const fourSteps = (done: number) =>
+  ['Read', 'Fix', 'Test', 'Tell'].map((text, i) => ({ text, status: i < done ? 'completed' : i === done ? 'in_progress' : 'pending' }))
+
+test('the bar moves on with the time the chat works on a step, slower past its guess, and fills the step only at its tick', async ($, on) => {
+  const clock = await session($, on)
+  await message($, 'build it')
+  const plan = (done: number) => $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(done) } as never)
+  await plan(0)
+  expect(await percent($)).toBe(0)
+  // The first step is guessed at 75 seconds: a minute in, most of its part.
+  await clock.advance(60_000)
+  let p = await percent($)
+  expect(p).toBeGreaterThanOrEqual(14)
+  expect(p).toBeLessThanOrEqual(17)
+  // The tick fills the step; the next one is guessed from it, a minute.
+  await plan(1)
+  expect(await percent($)).toBe(25)
+  await clock.advance(60_000)
+  p = await percent($)
+  expect(p).toBeGreaterThanOrEqual(40)
+  expect(p).toBeLessThanOrEqual(44)
+  // Far past its guess it slows down and never fills the step before its tick.
+  await clock.advance(30 * 60_000)
+  p = await percent($)
+  expect(p).toBeGreaterThanOrEqual(45)
+  expect(p).toBeLessThan(50)
+  await plan(2)
+  expect(await percent($)).toBe(50)
+})
+
+test('while the chat only waits for the person the bar stands still, and a turn of its own goes on from there', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on)
+  await message($, 'build it')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(0) } as never)
+  await clock.advance(30_000)
+  const moved = await percent($)
+  expect(moved).toBeGreaterThan(0)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  await clock.advance(10 * 60_000)
+  expect(await percent($)).toBe(moved)
+  await message($, '<task-notification>done</task-notification>', { kind: 'task-notification' })
+  await clock.advance(30_000)
+  expect(await percent($)).toBeGreaterThan(moved)
+})
+
+test('a background command keeps the bar moving after the turn ended', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const files = taskFiles(on)
+  const clock = await session($, on)
+  bash.answer = e => (e.tool === 'Bash' && e.run_in_background === true ? backgroundAnswer('long-test') : null)
+  files.set('long-test', 'starting\n')
+  await message($, 'run the tests')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(1) } as never)
+  await $.tool.call({ tool: 'Bash', ...BG } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  const before = await percent($)
+  await clock.advance(60_000)
+  expect(await percent($)).toBeGreaterThan(before)
+  // Its end stops the clock, while nothing else runs.
+  files.set('long-test', 'starting\nok\n[exited with code 0]\n')
+  await clock.advance(2000)
+  const ended = await percent($)
+  await clock.advance(5 * 60_000)
+  expect(await percent($)).toBe(ended)
+})
+
+test('inside Le Fluff the band moves with the clock, and is written only when the drawing changed', async ($, on) => {
+  const written: { path: string; text: string }[] = []
+  on('fs.write', async (_, e) => {
+    if (e.path.replace(/\\/g, '/').endsWith('/progress-desk.json')) written.push({ path: e.path, text: e.text })
+
+    return { value: undefined } as never
+  })
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  const alt = () => (JSON.parse(written.at(-1)!.text) as { rows: { alt: string }[] }).rows[0]?.alt ?? ''
+  await message($, 'build it')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(0) } as never)
+  await clock.advance(1000)
+  expect(alt()).toBe('Read: Tasks 0/4, 0%')
+  await clock.advance(60_000)
+  expect(alt()).toMatch(/^Read: Tasks 0\/4, 1[4-7]%$/)
+  // Waiting for the person: nothing changes, so nothing is written.
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  await clock.advance(1000)
+  const count = written.length
+  await clock.advance(60_000)
+  expect(written.length).toBe(count)
+})
+
 test("a subagent's own list stays off the bar, and the panel shows what it is doing", async ($, on) => {
   await session($, on)
   await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
