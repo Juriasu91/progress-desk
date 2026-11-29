@@ -61,7 +61,10 @@ export type AgentRun = {
 
 export type CommandStatus = 'running' | 'done' | 'failed' | 'stopped'
 
-/** A shell command the chat runs in the background (Bash or PowerShell with run_in_background), as the Agents panel shows it. */
+/**
+ * A shell command the chat runs in the background (Bash or PowerShell with run_in_background), or a Monitor watch, as the
+ * Agents panel shows it: the main chat's own, or a subagent's, under that subagent's card.
+ */
 export type BgCommand = {
   /** The background task's id, as the tool result names it. */
   id: string
@@ -73,8 +76,16 @@ export type BgCommand = {
   endedAt?: number
   /** Set when it ended with an exit code. */
   exitCode?: number
-  /** Where Claude Code writes the command's output; the end of the command is the last line of it. */
+  /** Where Claude Code writes the command's output; the end of the command is the last line of it. '' while not known. */
   file: string
+  /** 'monitor' for a Monitor watch; absent for a shell command. */
+  kind?: 'monitor'
+  /** The subagent that started it; absent for the main chat's own. */
+  agentId?: string
+  /** A Monitor watch: when its time limit is over for sure; absent for a watch with no limit. */
+  deadline?: number
+  /** A Monitor watch that ended at its time limit. */
+  isTimeUp?: boolean
 }
 
 /** The chat's working time, kept in the session's state so a reload of the mod goes on where it was. */

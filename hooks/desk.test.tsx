@@ -1863,3 +1863,215 @@ test('in Hebrew the cards are mirrored and their words are in Hebrew', { options
   const failed = rows.find(row => row.alt?.startsWith('בנייה'))!
   expect(failed.alt).toContain('נכשלה, קוד יציאה 3')
 })
+
+// --- Monitor watches, and the background commands of a subagent -----------------------------------------------
+
+// Claude Code's answer to a Monitor call: the watch's task id and its time limit, and no file.
+const monitorAnswer = (id: string, ms = 300_000) => ({
+  result: { taskId: id, timeoutMs: ms },
+  text: `Monitor started (task ${id}, expires in ${Math.round(ms / 1000)}s unless the source ends first; you get one notice at expiry — re-arm if you still need the watch).`,
+})
+
+// A task notification as Claude Code writes it: an event of a watch has no status, its end has one.
+const notice = (id: string, parts: Record<string, string>) =>
+  `<task-notification>\n<task-id>${id}</task-id>\n${Object.entries(parts)
+    .map(([k, v]) => `<${k}>${v}</${k}>`)
+    .join('\n')}\n</task-notification>`
+
+const rowsOf = (handed: () => Handed) => handed().panel!.rows.map(row => row.text ?? row.button?.label ?? row.alt)
+
+test('a Monitor watch of the main chat gets a card, and the card ends: by its notice, by its time limit, by TaskStop, by its file', async ($, on) => {
+  const handed = folder(on)
+  const files = taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  bash.answer = e => (e.tool === 'Monitor' ? monitorAnswer(String(e.command), Number(e.timeout_ms)) : null)
+
+  await $.tool.call({ tool: 'Monitor', command: 'ci', description: 'CI checks', timeout_ms: 600_000 } as never)
+  await $.tool.call({ tool: 'Monitor', command: 'log', description: 'Errors in the log', timeout_ms: 120_000 } as never)
+  await clock.advance(1000)
+  const side = handed().panel!
+  expect(rowsOf(handed)).toEqual([
+    '≈$0.00, 0 tokens, 0:00',
+    'No subagents yet.',
+    'Background commands · 2',
+    'Errors in the log: Watching, 0:01',
+    'CI checks: Watching, 0:01',
+  ])
+  expect(side.rows[4]!.svg).toContain('>Watching<')
+  expect(side.rows[4]!.svg).toContain('class="live"')
+
+  // An event of the watch ends nothing; its end notice does.
+  const told = (text: string) => $.prompt.submit({ text, origin: { kind: 'task-notification' }, wait: false } as never)
+  await told(notice('ci', { summary: 'Monitor event: "CI checks"', event: 'build: pass' }))
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toContain('CI checks: Watching, 0:02')
+  await told(notice('ci', { status: 'completed', summary: 'Monitor "CI checks" script completed (exit 0)' }))
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toEqual([
+    '≈$0.00, 0 tokens, 0:00',
+    'No subagents yet.',
+    'Background commands · 1',
+    'Errors in the log: Watching, 0:03',
+    '▾ Finished · 1',
+    'CI checks: Done, 0:02',
+  ])
+
+  // No notice comes for the other: a minute after its 2 minutes its time is up for sure, so the card never runs for ever.
+  await clock.advance(170_000)
+  expect(rowsOf(handed)).toContain('Errors in the log: Watching, 2:53')
+  await clock.advance(10_000)
+  expect(rowsOf(handed).slice(2)).toEqual(['▾ Finished · 2', 'Errors in the log: Time is up, 3:01', 'CI checks: Done, 0:02'])
+
+  // TaskStop ends one at once.
+  await $.tool.call({ tool: 'Monitor', command: 'pr', description: 'PR comments', timeout_ms: 1_800_000 } as never)
+  await clock.advance(1000)
+  await $.tool.call({ tool: 'TaskStop', task_id: 'pr' } as never)
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toContain('PR comments: Stopped, 0:01')
+
+  // Once a shell command showed where the task files are, a watch's own file ends it too, here stopped by the person.
+  bash.answer = e =>
+    e.tool === 'Monitor' ? monitorAnswer(String(e.command), Number(e.timeout_ms)) : e.tool === 'Bash' ? backgroundAnswer('srv') : null
+  files.set('srv', 'x\n')
+  await $.tool.call({ tool: 'Bash', command: 'npm start', description: 'Serve', run_in_background: true } as never)
+  files.set('port', 'up\n')
+  await $.tool.call({ tool: 'Monitor', command: 'port', description: 'Port 3000', timeout_ms: 300_000 } as never)
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toContain('Port 3000: Watching, 0:01')
+  files.set('port', 'up\n\n[killed]\n')
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toContain('Port 3000: Stopped, 0:02')
+  expect(rowsOf(handed)).toContain('Serve: Running, 0:02')
+})
+
+test('a background command of a subagent shows under that subagent, and goes with it when it is folded away', async ($, on) => {
+  const handed = folder(on)
+  on('turn.complete', async () => ({ text: 'Fixed.' }) as never)
+  on('ui.panes', async () => ({ value: [] }) as never)
+  const files = taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  bash.answer = e => (e.tool === 'Bash' && e.run_in_background === true ? backgroundAnswer(String(e.command)) : null)
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  files.set('sub-test', 'x\n')
+  files.set('main-build', 'x\n')
+  await $.tool.call({ tool: 'Bash', command: 'sub-test', description: 'Run its tests', run_in_background: true, agentId: 'a1' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'main-build', description: 'Build', run_in_background: true } as never)
+  await clock.advance(1000)
+  let rows = rowsOf(handed)
+  // The subagent's command sits right under its card, the main chat's under its own head.
+  const card = rows.findIndex(row => row?.startsWith('Fix it: '))
+  expect(card).toBeGreaterThan(0)
+  expect(rows[card + 1]).toBe('Run its tests: Running, 0:01')
+  expect(rows.slice(card + 2)).toEqual(['Background commands · 1', 'Build: Running, 0:01'])
+  // The same card, moved in, with a thin line from the subagent's card.
+  const sub = handed().panel!.rows[card + 1]!
+  expect(sub.svg).toContain('translate(18,0)')
+  expect(sub.svg).toContain('>Run its tests<')
+
+  // Its file ends it; the subagent ends; both go under Finished, the command still under its subagent.
+  files.set('sub-test', 'x\n[exited with code 0]\n')
+  await $.turn.complete({ agentId: 'a1', reason: 'answer', answer: 'Fixed.' } as never)
+  await clock.advance(1000)
+  rows = rowsOf(handed)
+  const done = rows.indexOf('▾ Finished · 1')
+  expect(done).toBeGreaterThan(0)
+  expect(rows[done + 1]).toMatch(/^Fix it: /)
+  expect(rows[done + 2]).toBe('Run its tests: Done, 0:02')
+
+  // Folded away, its command goes with it.
+  files.press('done')
+  await clock.advance(500)
+  rows = rowsOf(handed)
+  expect(rows.at(-1)).toBe('▸ Finished · 1')
+  expect(rows.some(row => row?.startsWith('Run its tests'))).toBe(false)
+
+  // The terminal draws it under the subagent too, after a thin corner.
+  files.press('done')
+  await clock.advance(500)
+  const ui = await $.ui.mount({
+    plugin: 'progress-desk',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'desk-agents',
+    props: { title: 'Agents', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+  } as never)
+  const texts = (await ui.findAll({ type: 'Text' })).map(one => one.text ?? '')
+  await ui.unmount()
+  expect(texts).toContain('└')
+  expect(texts.indexOf('Run its tests')).toBeGreaterThan(texts.indexOf('Fix it'))
+})
+
+test('a Monitor watch of a subagent shows under it too, and a notice in its own conversation ends it', async ($, on) => {
+  const handed = folder(on)
+  taskFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1' })
+  bash.answer = e => (e.tool === 'Monitor' ? monitorAnswer(String(e.command), 300_000) : null)
+  await $.agent.spawn({ description: 'Watch CI', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  await $.tool.call({ tool: 'Monitor', command: 'w1', description: 'CI of the PR', timeout_ms: 300_000, agentId: 'a1' } as never)
+  await clock.advance(1000)
+  let rows = rowsOf(handed)
+  const card = rows.findIndex(row => row?.startsWith('Watch CI: '))
+  expect(rows[card + 1]).toBe('CI of the PR: Watching, 0:01')
+  // A subagent's watch has no head of the main chat's commands.
+  expect(rows.some(row => row?.startsWith('Background commands'))).toBe(false)
+
+  // The notice comes into the subagent's own conversation, while its turn runs.
+  const row = (text: string) => ({
+    message: { type: 'user', role: 'user', isMeta: true, content: [{ type: 'text', text }] },
+    door: 'delivery',
+    origin: { kind: 'task-notification' },
+    uuid: `u-${text.length}`,
+    agentId: 'a1',
+  })
+  await $.session.append(row(notice('w1', { summary: 'Monitor event: "CI of the PR"', event: 'lint: pass' })) as never)
+  await clock.advance(1000)
+  expect(rowsOf(handed)[card + 1]).toBe('CI of the PR: Watching, 0:02')
+  await $.session.append(row(notice('w1', { status: 'failed', summary: 'Monitor "CI of the PR" script failed (exit 3)' })) as never)
+  await clock.advance(1000)
+  rows = rowsOf(handed)
+  expect(rows[card + 1]).toBe('CI of the PR: Failed, exit code 3, 0:02')
+  expect(handed().panel!.rows[card + 1]!.svg).toContain('translate(18,0)')
+})
+
+test("a watch's file is found beside the scratchpad before any shell command, a quoted notice ends nothing, and no watch runs past 31 minutes", { timeoutMs: 60_000 }, async ($, on) => {
+  const handed = folder(on)
+  const files = taskFiles(on)
+  // Claude Code keeps the task files in "tasks", beside the session's scratchpad folder.
+  on('session.info', async () => ({ value: { transcriptPath: '', scratchpadDir: `${taskDir.slice(0, -'tasks\\'.length)}scratchpad` } }) as never)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  bash.answer = e => (e.tool === 'Monitor' ? monitorAnswer(String(e.command), Number(e.timeout_ms)) : null)
+
+  // No shell command named the folder; the watch's own file ends it all the same.
+  files.set('ready', 'up\n')
+  await $.tool.call({ tool: 'Monitor', command: 'ready', description: 'Server ready', timeout_ms: 60_000 } as never)
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toContain('Server ready: Watching, 0:01')
+  files.set('ready', 'up\n\n[exited with code 0]\n')
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toContain('Server ready: Done, 0:02')
+
+  // The chat's own answer that quotes a notice is no notice: the watch goes on.
+  files.set('slow', '')
+  await $.tool.call({ tool: 'Monitor', command: 'slow', description: 'Slow log', timeout_ms: 5_000 } as never)
+  await $.session.append({
+    message: { type: 'assistant', role: 'assistant', content: [{ type: 'text', text: notice('slow', { status: 'completed', summary: 'Monitor "Slow log" stream ended' }) }] },
+    door: 'response',
+    origin: { kind: 'model', model: 'claude-opus-5-5' },
+    uuid: 'u-quote',
+  } as never)
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toContain('Slow log: Watching, 0:01')
+  // Killed at its time limit: Time is up, from the file alone.
+  await clock.advance(4000)
+  files.set('slow', '\n[killed]\n')
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toContain('Slow log: Time is up, 0:06')
+
+  // An answer that gives no limit, and an hour asked: Claude Code stops a watch at 30 minutes, so its card ends a minute after.
+  bash.answer = e => (e.tool === 'Monitor' ? { result: { taskId: String(e.command) }, text: monitorAnswer(String(e.command), 1_800_000).text } : null)
+  await $.tool.call({ tool: 'Monitor', command: 'long', description: 'PR comments', timeout_ms: 3_600_000 } as never)
+  await clock.advance(1_860_000)
+  expect(rowsOf(handed)).toContain('PR comments: Watching, 31:00')
+  await clock.advance(1000)
+  expect(rowsOf(handed)).toContain('PR comments: Time is up, 31:01')
+})

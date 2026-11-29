@@ -90,6 +90,9 @@ const STRINGS = {
     cmdFailed: 'Failed, exit code',
     cmdFailedNoCode: 'Failed',
     cmdStopped: 'Stopped',
+    watch: 'Watch',
+    watching: 'Watching',
+    timeUp: 'Time is up',
     tier: { light: 'light', medium: 'medium', careful: 'careful', heavy: 'heavy', fable: 'fable', other: 'other' },
     effort: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
   },
@@ -138,6 +141,9 @@ const STRINGS = {
     cmdFailed: 'Ошибка, код выхода',
     cmdFailedNoCode: 'Ошибка',
     cmdStopped: 'Остановлена',
+    watch: 'Наблюдение',
+    watching: 'Следит',
+    timeUp: 'Время вышло',
     tier: { light: 'light', medium: 'medium', careful: 'careful', heavy: 'heavy', fable: 'fable', other: 'other' },
     effort: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
   },
@@ -186,6 +192,9 @@ const STRINGS = {
     cmdFailed: 'נכשלה, קוד יציאה',
     cmdFailedNoCode: 'נכשלה',
     cmdStopped: 'נעצרה',
+    watch: 'מעקב',
+    watching: 'עוקב',
+    timeUp: 'הזמן נגמר',
     tier: { light: 'קל', medium: 'בינוני', careful: 'זהיר', heavy: 'כבד', fable: 'פייבל', other: 'אחר' },
     effort: { low: 'נמוך', medium: 'בינוני', high: 'גבוה', xhigh: 'גבוה מאוד', max: 'מקסימלי' },
   },
@@ -395,7 +404,11 @@ async function workClock($: EngineInterface): Promise<void> {
   const wasWorking = isWorkingNow
   if (isWorkingNow && workTickAt) workedMs += Math.max(0, at - workTickAt)
   workTickAt = at
-  const isBusy = (await read($, agents)).some(a => a.status === 'running') || (await read($, commands)).some(c => c.status === 'running')
+  // Only the main chat's own shell commands count, as before Monitor watches and a subagent's commands had cards: a watch
+  // may wait for half an hour, and a subagent counts as long as it runs.
+  const isBusy =
+    (await read($, agents)).some(a => a.status === 'running') ||
+    (await read($, commands)).some(c => c.status === 'running' && !c.kind && !c.agentId)
   isWorkingNow = isTurnOn || isBusy
   // Kept in the session's state, so a reload of the mod goes on where it was; written only while something counts.
   if (wasWorking || isWorkingNow) await update($, work, () => ({ isTurnOn, workedMs, tickAt: workTickAt, isWorking: isWorkingNow }))
@@ -1054,18 +1067,38 @@ const commandElapsed = (c: BgCommand, at: number): number => (c.endedAt ?? Math.
 // "Running", "Done", "Failed, exit code 1" or "Stopped", in the panel's language.
 const commandState = (c: BgCommand): string => {
   const s = tr()
-  if (c.status === 'running') return s.cmdRunning
+  // A Monitor watch says "Watching" while it runs, and "Time is up" when its time limit ended it.
+  if (c.status === 'running') return c.kind === 'monitor' ? s.watching : s.cmdRunning
   if (c.status === 'done') return s.done
-  if (c.status === 'stopped') return s.cmdStopped
+  if (c.status === 'stopped') return c.isTimeUp ? s.timeUp : s.cmdStopped
   return c.exitCode === undefined ? s.cmdFailedNoCode : `${s.cmdFailed} ${c.exitCode}`
 }
 
 const commandColor = (c: BgCommand): string => (c.status === 'failed' ? RED : c.status === 'done' ? DONE : c.status === 'stopped' ? GREY : ACCENT)
 
-const commandAlt = (c: BgCommand, at: number): string => `${c.title || tr().command}: ${commandState(c)}, ${fmtTime(commandElapsed(c, at))}`
+const commandTitle = (c: BgCommand): string => c.title || (c.kind === 'monitor' ? tr().watch : tr().command)
+
+const commandAlt = (c: BgCommand, at: number): string => `${commandTitle(c)}: ${commandState(c)}, ${fmtTime(commandElapsed(c, at))}`
+
+// How far a subagent's own commands sit in, under its card, with a thin line from the card above.
+const SUB_INSET = 18
 
 // A small terminal window on the left (">_"), the usual working mark while it runs, a check, a cross or a square at the end.
-const commandSvg = (W: number, c: BgCommand, at: number): string => {
+// A subagent's command is the same card, moved in by `inset`, with a thin line that joins it to the subagent's card.
+const commandSvg = (W: number, c: BgCommand, at: number, inset = 0): string => {
+  if (inset <= 0) return svg(W, CMD_H, commandBody(W, c, at))
+  const x = isRtl() ? 0 : inset
+  const line = mx(W, inset / 2)
+  const hook = isRtl() ? -(inset / 2 - 3) : inset / 2 - 3
+  return svg(
+    W,
+    CMD_H,
+    `<path class="ln" d="M${line} 0V${CMD_H / 2}h${hook}" fill="none" stroke-width="1.4"/>
+<g transform="translate(${x},0)">${commandBody(W - inset, c, at)}</g>`,
+  )
+}
+
+const commandBody = (W: number, c: BgCommand, at: number): string => {
   const color = commandColor(c)
   const textW = W - 42 - 22
   // The window and the prompt are drawn in their own box, which Hebrew moves to the right edge; the prompt is not mirrored.
@@ -1074,16 +1107,26 @@ const commandSvg = (W: number, c: BgCommand, at: number): string => {
     c.status === 'stopped'
       ? `<rect class="m" x="${mx(W, W - 12, 8)}" y="12" width="8" height="8" rx="1.5"/>`
       : statusMark(mx(W, W - 8), 16, c.status, color)
-  return svg(
-    W,
-    CMD_H,
-    `${icon}
-<text class="t" ${startText(W, 42, 18)} font-family="${FONT}" font-size="13" font-weight="600">${xml(fitText(c.title || tr().command, 13, textW))}</text>
+  return `${icon}
+<text class="t" ${startText(W, 42, 18)} font-family="${FONT}" font-size="13" font-weight="600">${xml(fitText(commandTitle(c), 13, textW))}</text>
 <text ${startText(W, 42, 34)} font-family="${FONT}" font-size="11"><tspan fill="${color}">${xml(commandState(c))}</tspan></text>
 <text class="s" ${endText(W, W - 22, 34)} font-family="${FONT}" font-size="11" font-variant-numeric="tabular-nums">${fmtTime(commandElapsed(c, at))}</text>
 ${mark}
-<line class="ln" x1="0" y1="${CMD_H - 0.5}" x2="${W}" y2="${CMD_H - 0.5}"/>`,
-  )
+<line class="ln" x1="0" y1="${CMD_H - 0.5}" x2="${W}" y2="${CMD_H - 0.5}"/>`
+}
+
+// The commands of the panel: the main chat's own, and each subagent's, drawn under that subagent's card. A subagent's
+// command whose subagent has no card is left out, as a subagent's commands were before they had cards of their own.
+const commandsOf = (cmds: readonly BgCommand[]) => {
+  const main = cmds.filter(c => !c.agentId)
+  const of = (a: AgentRun): BgCommand[] => (a.agentId ? cmds.filter(c => c.agentId === a.agentId).reverse() : [])
+  const subCount = (as: readonly AgentRun[]) => as.reduce((n, a) => n + of(a).length, 0)
+  return {
+    running: main.filter(c => c.status === 'running').reverse(),
+    finished: main.filter(c => c.status !== 'running').reverse(),
+    of,
+    subCount,
+  }
 }
 
 // How far a helper chat is, as the progress-desk of that chat wrote it (see writeProgress) and Le Fluff handed on.
@@ -1322,12 +1365,16 @@ async function sideOf(
   const running = list.filter(a => a.status === 'running').reverse()
   const finished = list.filter(a => a.status !== 'running').reverse()
   const cmds = await read($, commands)
-  const runningCmds = cmds.filter(c => c.status === 'running').reverse()
-  const finishedCmds = cmds.filter(c => c.status !== 'running').reverse()
+  const byWho = commandsOf(cmds)
+  const runningCmds = byWho.running
+  const finishedCmds = byWho.finished
   const cmdAt = Math.max(at, ...cmds.map(c => c.startedAt))
   const planned = plannedOf(f, list)
   const t = totals(list, at, await helperTotals($))
   const title = f && !f.isFinished ? f.title : ''
+  // A subagent's own commands, each under its card, moved in.
+  const subCmds = (a: AgentRun): SideRow[] =>
+    byWho.of(a).map(c => ({ svg: alwaysDark(commandSvg(SIDE_W, c, cmdAt, SUB_INSET)), width: SIDE_W, height: CMD_H, alt: commandAlt(c, cmdAt) }))
   const summary = `≈${fmtCost(t.cost)}, ${fmtTokens(t.tokens)} ${s.tokensWord}, ${fmtTime(t.time)}`
   const drawing = (source: string, height: number, alt: string): SideRow => ({ svg: alwaysDark(source), width: SIDE_W, height, alt })
   const side = (rows: SideRow[]) => ({
@@ -1349,14 +1396,14 @@ async function sideOf(
   }
   if (list.length === 0 && planned.length === 0) rows.push({ text: s.empty })
   if (running.length > 0) rows.push({ text: `${s.running} · ${running.length}` })
-  for (const a of running) rows.push(drawing(agentSvg(SIDE_W, a, at), 66, `${a.description}: ${modelName(a.model)}, ${s.isRunning}`))
+  for (const a of running) rows.push(drawing(agentSvg(SIDE_W, a, at), 66, `${a.description}: ${modelName(a.model)}, ${s.isRunning}`), ...subCmds(a))
   // Shell commands that run in the background: running ones under their own head, finished ones under the Finished head with the subagents.
   if (runningCmds.length > 0) rows.push({ text: `${s.commands} · ${runningCmds.length}` })
   for (const c of runningCmds) rows.push(drawing(commandSvg(SIDE_W, c, cmdAt), CMD_H, commandAlt(c, cmdAt)))
   const finishedCount = finished.length + finishedCmds.length
   if (finishedCount > 0) rows.push({ button: { id: 'done', label: `${p.isDoneCollapsed ? (isRtl() ? '◂' : '▸') : '▾'} ${s.finished} · ${finishedCount}` } })
   if (!p.isDoneCollapsed) {
-    for (const a of finished) rows.push(drawing(agentSvg(SIDE_W, a, at), 66, `${a.description}: ${modelName(a.model)}, ${s.isFinished}`))
+    for (const a of finished) rows.push(drawing(agentSvg(SIDE_W, a, at), 66, `${a.description}: ${modelName(a.model)}, ${s.isFinished}`), ...subCmds(a))
     for (const c of finishedCmds) rows.push(drawing(commandSvg(SIDE_W, c, cmdAt), CMD_H, commandAlt(c, cmdAt)))
   }
   if (planned.length > 0) rows.push({ text: `${s.planned} · ${planned.length}` })
@@ -1654,8 +1701,23 @@ async function handOver($: EngineInterface): Promise<void> {
 // moved there when it ran long) answers "Command running in background with ID: <id>. Output is being written to: <file>".
 // Claude Code writes the end into the last line of that file: "[exited with code N]", or "[killed]" for one that was stopped.
 // So the mod notes the id and the file at the call, and looks at the end of the file once a second, reading only the last bytes,
-// and only when the file's size changed. A command that was stopped with TaskStop ends at once. Only the main chat's own commands
-// are noted: a subagent's stay off the panel, as its own to-do list does. Monitor watches are not noted: they have no such file.
+// and only when the file's size changed. A command that was stopped with TaskStop ends at once. A subagent's commands are noted
+// too, with its id, and drawn under its card; its own to-do list still stays off the bar.
+//
+// Monitor watches: a Monitor call answers "Monitor started (task <id>, expires in 20s …)", with { taskId, timeoutMs, persistent }
+// as its record, and no file. Claude Code writes its output into a file all the same, <id>.output in the same tasks folder as the
+// shell commands' files, with the same last line: "[exited with code N]" when its script ended, "[killed]" when it was stopped or
+// its time was up. A watch ends, as far as the mod can tell, at the first of these:
+// - TaskStop with its id: Stopped.
+// - A task notification that names its id (in the main chat's or a subagent's conversation): "<status>completed</status>" is Done,
+//   "failed" is Failed with the exit code its summary gives, "killed" is Stopped, and the event "[Monitor expired after …]" is
+//   Time is up. The events in between carry no status and end nothing.
+// - The last line of its file, once the tasks folder is known: from a shell command's file, or from a notification's <output-file>;
+//   until then it is looked for beside the session's scratchpad folder, where Claude Code keeps it today.
+// - Its time limit, which every watch but a persistent one has (at most 30 minutes, the answer gives it), and a minute more:
+//   Time is up. A persistent watch ends at the latest after CMD_MAX_RUN, as Stopped. The end of the session stops every watch.
+// A watch whose script prints the end line of another task's file (a watch on a background command's output) may look Done
+// a little early, when that line is its own last line: the file cannot tell the two apart.
 
 const MAX_COMMANDS = 50
 // The end of the file is read with this many bytes at most, however large the file is.
@@ -1686,7 +1748,7 @@ const backgroundTask = (passed: unknown): { id: string; file: string } | null =>
 }
 
 // Notes a background command; true when the call started one. Never throws: a chat must not break for a card.
-async function trackCommand($: EngineInterface, tool: string, args: Args, passed: unknown): Promise<boolean> {
+async function trackCommand($: EngineInterface, tool: string, args: Args, passed: unknown, agentId?: string): Promise<boolean> {
   try {
     const task = backgroundTask(passed)
     if (!task) return false
@@ -1698,7 +1760,9 @@ async function trackCommand($: EngineInterface, tool: string, args: Args, passed
       status: 'running',
       startedAt: at,
       file: task.file,
+      ...(agentId ? { agentId } : {}),
     }
+    taskFolder = folderOf(task.file) || taskFolder
     seenSize.delete(task.id)
     await update($, commands, list => [...list.filter(c => c.id !== run.id), run].slice(-MAX_COMMANDS))
     await update($, now, () => at)
@@ -1722,19 +1786,155 @@ async function stopCommands($: EngineInterface, args: Args, passed: unknown): Pr
   }
 }
 
-// How a running command ended, or null while it runs.
-async function lookAtCommand($: EngineInterface, c: BgCommand, at: number): Promise<Pick<BgCommand, 'status' | 'exitCode'> | null> {
-  if (at - c.startedAt > CMD_MAX_RUN) return { status: 'stopped' }
+type Ending = Pick<BgCommand, 'status' | 'exitCode' | 'isTimeUp'> & { file?: string }
+
+// The folder Claude Code writes the task files of this session into, as a shell command's file or a notification showed it; ''
+// while none was seen. A Monitor answer names no file, so its file is looked for here.
+let taskFolder = ''
+const folderOf = (file: string): string => /^(.*[\\/])[^\\/]+\.output$/.exec(file)?.[1] ?? ''
+const fileIn = (folder: string, id: string): string => (folder ? `${folder}${id}.output` : '')
+
+// Until then, the folder "tasks" beside the session's scratchpad folder, where Claude Code keeps the task files today; only a
+// guess, so it is never noted on a card. null until looked for, once for each load of the mod.
+let guessedFolder: string | null = null
+async function guessFolder($: EngineInterface): Promise<string> {
+  if (guessedFolder !== null) return guessedFolder
+  guessedFolder = ''
   try {
-    const { size } = await $.fs.stat(c.file)
+    const dir = (await $.session.info()).scratchpadDir ?? ''
+    const parent = /^(.*[\\/])scratchpad[\\/]?$/.exec(dir)?.[1]
+    if (parent) guessedFolder = `${parent}tasks${parent.endsWith('\\') ? '\\' : '/'}`
+  } catch {
+    // No scratchpad: the notices, the time limit and TaskStop still end the card.
+  }
+  return guessedFolder
+}
+
+// A Monitor watch's time limit, as Claude Code takes it when its answer gives none: 5 minutes, and at most 30 minutes.
+const MON_DEFAULT_MS = 300_000
+const MON_MAX_MS = 1_800_000
+// After its time limit a watch is over for sure a minute later, so its card never waits for a notice that does not come.
+const MON_GRACE = 60_000
+const MON_START = /^\s*Monitor started \(task ([\w-]{1,64})/
+
+// Notes a Monitor watch; true when the call started one. Never throws: a chat must not break for a card.
+async function trackMonitor($: EngineInterface, args: Args, passed: unknown, agentId?: string): Promise<boolean> {
+  try {
+    if (!passed || typeof passed !== 'object') return false
+    const r = passed as { text?: unknown; result?: unknown; isError?: unknown; deny?: unknown }
+    if (r.deny !== undefined || r.isError) return false
+    const rec = r.result && typeof r.result === 'object' ? (r.result as Record<string, unknown>) : null
+    const text = [r.text, r.result].filter((v): v is string => typeof v === 'string').join('\n')
+    const named = typeof rec?.taskId === 'string' && /^[\w-]{1,64}$/.test(rec.taskId) ? rec.taskId : ''
+    const id = named || MON_START.exec(text)?.[1]
+    if (!id) return false
+    const at = await $.clock.now()
+    // The answer's own limit; else the call's, as Claude Code would take it. A persistent watch, or a limit of 0, has none.
+    const given = typeof rec?.timeoutMs === 'number' && Number.isFinite(rec.timeoutMs) ? rec.timeoutMs : undefined
+    const asked = typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms) ? Math.min(Math.max(args.timeout_ms, 0), MON_MAX_MS) : MON_DEFAULT_MS
+    const limit = rec?.persistent === true ? 0 : (given ?? asked)
+    const run: BgCommand = {
+      id,
+      tool: 'Monitor',
+      kind: 'monitor',
+      title: clip(oneLine(args.description) || oneLine(args.command) || oneLine((args.ws as { url?: unknown } | undefined)?.url), MAX_TITLE),
+      status: 'running',
+      startedAt: at,
+      file: fileIn(taskFolder, id),
+      ...(limit > 0 ? { deadline: at + limit + MON_GRACE } : {}),
+      ...(agentId ? { agentId } : {}),
+    }
+    seenSize.delete(id)
+    await update($, commands, list => [...list.filter(c => c.id !== run.id), run].slice(-MAX_COMMANDS))
+    await update($, now, () => at)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const NOTICE = /<task-notification>([\s\S]*?)<\/task-notification>/g
+const tag = (body: string, name: string): string => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body)?.[1]?.trim() ?? ''
+
+// How a task notification says a Monitor watch ended, or null for one of its events, which end nothing.
+const noticeEnd = (body: string): Ending | null => {
+  const status = tag(body, 'status').toLowerCase()
+  if (status === 'completed') return { status: 'done', exitCode: 0 }
+  if (status === 'failed') {
+    const code = /\(exit(?: code)? (-?\d+)\)/.exec(tag(body, 'summary'))?.[1]
+    return code === undefined ? { status: 'failed' } : { status: 'failed', exitCode: Number(code) }
+  }
+  if (status === 'killed' || status === 'stopped') return { status: 'stopped' }
+  if (/expired|timed?[ _-]?out/.test(status) || /\[Monitor expired\b/.test(tag(body, 'event'))) return { status: 'stopped', isTimeUp: true }
+  return null
+}
+
+// Ends the Monitor watches that a task notification says ended, and learns the tasks folder from it. Never throws.
+async function noteNotices($: EngineInterface, text: string): Promise<void> {
+  try {
+    if (!text.includes('<task-notification>')) return
+    const ended = new Map<string, Ending>()
+    for (const match of text.matchAll(NOTICE)) {
+      const body = match[1] ?? ''
+      const id = tag(body, 'task-id')
+      if (!id) continue
+      const file = tag(body, 'output-file')
+      if (file && !taskFolder) taskFolder = folderOf(file)
+      const how = noticeEnd(body)
+      if (how) ended.set(id, file ? { ...how, file } : how)
+    }
+    if (ended.size === 0) return
+    const list = await read($, commands)
+    if (!list.some(c => c.kind === 'monitor' && c.status === 'running' && ended.has(c.id))) return
+    const at = await $.clock.now()
+    await update($, commands, cmds =>
+      cmds.map(c => {
+        const how = c.kind === 'monitor' && c.status === 'running' ? ended.get(c.id) : undefined
+        return how ? { ...c, ...how, endedAt: at } : c
+      }),
+    )
+    await update($, now, () => at)
+  } catch {
+    // The file, the time limit or TaskStop says the same.
+  }
+}
+
+// The text a row of a conversation carries, for the task notifications in it.
+const rowText = (content: unknown): string =>
+  Array.isArray(content)
+    ? content
+        .map(block => (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text' ? String((block as { text?: unknown }).text ?? '') : ''))
+        .join('\n')
+    : typeof content === 'string'
+      ? content
+      : ''
+
+// The end of the session stops every watch it started.
+async function stopMonitors($: EngineInterface): Promise<void> {
+  try {
+    const list = await read($, commands)
+    if (!list.some(c => c.kind === 'monitor' && c.status === 'running')) return
+    const at = await $.clock.now()
+    await update($, commands, cmds => cmds.map(c => (c.kind === 'monitor' && c.status === 'running' ? { ...c, status: 'stopped', endedAt: at } : c)))
+  } catch {
+    // Nothing to keep.
+  }
+}
+
+// How the end of a command's file says it ended, or null while it runs or the file cannot be read.
+async function lookAtFile($: EngineInterface, c: BgCommand, file: string, at: number): Promise<Ending | null> {
+  try {
+    const { size } = await $.fs.stat(file)
     // The end is only looked for when the file grew: a test log can be many MB.
     if (seenSize.get(c.id) === size) return null
     const offset = Math.max(0, size - CMD_TAIL)
-    const tail = String(await $.fs.read(c.file, { offset, length: size - offset }))
+    const tail = String(await $.fs.read(file, { offset, length: size - offset }))
     seenSize.set(c.id, size)
     const end = EXIT_LINE.exec(tail)
     if (!end) return null
-    if (end[2]) return { status: 'stopped' }
+    // A watch that was killed once its time limit ran out ended by its time. Its clock started a moment before the mod's did.
+    const isLate = c.kind === 'monitor' && c.deadline !== undefined && at >= c.deadline - MON_GRACE - 2000
+    if (end[2]) return isLate ? { status: 'stopped', isTimeUp: true } : { status: 'stopped' }
     const code = Number(end[1])
     return code === 0 ? { status: 'done', exitCode: 0 } : { status: 'failed', exitCode: code }
   } catch {
@@ -1743,11 +1943,24 @@ async function lookAtCommand($: EngineInterface, c: BgCommand, at: number): Prom
   }
 }
 
+// How a running command ended, or null while it runs.
+async function lookAtCommand($: EngineInterface, c: BgCommand, at: number): Promise<Ending | null> {
+  if (at - c.startedAt > CMD_MAX_RUN) return { status: 'stopped' }
+  // A watch noted before the tasks folder was known looks for its file there once it is, and beside the scratchpad until then.
+  const file = c.file || (c.kind === 'monitor' ? fileIn(taskFolder || (await guessFolder($)), c.id) : '')
+  const how = file ? await lookAtFile($, c, file, at) : null
+  if (how) return file === c.file ? how : { ...how, file }
+  if (c.deadline !== undefined && at > c.deadline) return { status: 'stopped', isTimeUp: true }
+  return null
+}
+
 async function watchCommands($: EngineInterface): Promise<void> {
   const running = (await read($, commands)).filter(c => c.status === 'running')
   if (running.length === 0) return
+  // After a reload of the mod the folder is found again in the files it noted.
+  if (!taskFolder) taskFolder = (await read($, commands)).map(c => folderOf(c.file)).find(Boolean) ?? ''
   const at = await $.clock.now()
-  const ended = new Map<string, Pick<BgCommand, 'status' | 'exitCode'>>()
+  const ended = new Map<string, Ending>()
   for (const c of running) {
     const how = await lookAtCommand($, c, at)
     if (how) ended.set(c.id, how)
@@ -1881,10 +2094,15 @@ export const register: Register = (on, options) => {
     // Only the main chat keeps the bar. A subagent that calls this tool gets an answer instead of an
     // error, because nothing stands behind the tool but this hook.
     if (agentId && tool === OWN_TOOL) return { result: 'Only the main chat keeps a plan. Carry on with your task.' } as never
-    // A subagent's call: show what it is doing. A subagent's own to-do list stays off the bar.
+    // A subagent's call: show what it is doing. A subagent's own to-do list stays off the bar. Its background commands and
+    // Monitor watches get cards under its own card; TaskStop ends one.
     if (agentId) {
       await update($, agents, list => list.map(a => (a.agentId === agentId ? { ...a, stepNote: activity(tool, args) } : a)))
-      return next(e)
+      const passed = await next(e)
+      if (tool === 'Bash' || tool === 'PowerShell') await trackCommand($, tool, args, passed, agentId)
+      else if (tool === 'Monitor') await trackMonitor($, args, passed, agentId)
+      else if (tool === 'TaskStop') await stopCommands($, args, passed)
+      return passed
     }
     if (tool === OWN_TOOL) {
       isListSeen = true
@@ -1901,9 +2119,11 @@ export const register: Register = (on, options) => {
       // Inside Le Fluff the chat that opened this one shows what it does now, in the same words as for a subagent.
       if (leFluff) me.activity = activity(tool, args)
       const passed = await next(e)
-      // A shell command in the background gets a card; TaskStop ends one.
+      // A shell command in the background and a Monitor watch get a card; TaskStop ends one.
       if (tool === 'Bash' || tool === 'PowerShell') {
         if ((await trackCommand($, tool, args, passed)) && options.autoOpen !== 'never') await autoOpen($, 'any-agent').catch(() => undefined)
+      } else if (tool === 'Monitor') {
+        if ((await trackMonitor($, args, passed)) && options.autoOpen !== 'never') await autoOpen($, 'any-agent').catch(() => undefined)
       } else if (tool === 'TaskStop') await stopCommands($, args, passed)
       turnCalls++
       if (isListSeen || isNudged || inDesktop || hasDesktopList || turnCalls < NUDGE_AFTER || !passed || typeof passed !== 'object' || 'deny' in passed) return passed
@@ -1935,7 +2155,18 @@ export const register: Register = (on, options) => {
     // A compact goes on with the same work. A message typed while the chat works takes the list off when
     // it starts a turn of its own; one the running turn takes in keeps it.
     isNewTask = PERSON.has(e.origin?.kind) && !e.isMeta && e.command?.name !== 'compact'
+    // A task notification may say that a Monitor watch ended.
+    if (e.origin?.kind === 'task-notification') await noteNotices($, String(e.text ?? ''))
     return next(e)
+  })
+
+  // A task notification that reaches a conversation, the main chat's or a subagent's, while its turn runs: folded into the
+  // turn, kept as a queued message, or in the queue's own record. Only these rows are looked at; each is kept as it is, and
+  // only its text is read.
+  on('session.append', { door: ['delivery', 'attachment', 'queue'] }, async ($, e, next) => {
+    const kept = await next(e)
+    await noteNotices($, rowText(e.message?.content))
+    return kept
   })
 
   on('turn.start', async ($, e, next) => {
@@ -1968,7 +2199,7 @@ export const register: Register = (on, options) => {
       isNewTask = false
       await update($, plan, () => [])
       await hideBar($)
-    }
+    } else await stopMonitors($)
     return next(e)
   })
 
@@ -2100,8 +2331,9 @@ export const register: Register = (on, options) => {
     const running = list.filter(a => a.status === 'running').reverse()
     const finished = list.filter(a => a.status !== 'running').reverse()
     const cmds = await read($, commands)
-    const runningCmds = cmds.filter(c => c.status === 'running').reverse()
-    const finishedCmds = cmds.filter(c => c.status !== 'running').reverse()
+    const byWho = commandsOf(cmds)
+    const runningCmds = byWho.running
+    const finishedCmds = byWho.finished
     const cmdAt = Math.max(at, ...cmds.map(c => c.startedAt))
     const finishedCount = finished.length + finishedCmds.length
     const planned = plannedOf(f, list)
@@ -2151,8 +2383,20 @@ export const register: Register = (on, options) => {
       const shownDoneCmds = p.isDoneCollapsed ? 0 : finishedCmds.length
       const lines =
         1 + (isEmpty ? 1 : 0) + (running.length > 0 ? 1 : 0) + (runningCmds.length > 0 ? 1 : 0) + (finishedCount > 0 ? 1 : 0) + (planned.length > 0 ? 1 : 0)
+      const shownSubCmds = byWho.subCount(running) + (p.isDoneCollapsed ? 0 : byWho.subCount(finished))
       const gridH =
-        headerHeight(title) + lines * LINE_H + (running.length + shownDone) * 66 + (runningCmds.length + shownDoneCmds) * CMD_H + planned.length * 46
+        headerHeight(title) +
+        lines * LINE_H +
+        (running.length + shownDone) * 66 +
+        (runningCmds.length + shownDoneCmds + shownSubCmds) * CMD_H +
+        planned.length * 46
+      // An agent's card, with its own commands under it, moved in.
+      const agentCard = (a: AgentRun, word: string) => [
+        <Svg key={a.id} source={agentSvg(W, a, at)} alt={`${a.description}: ${modelName(a.model)}, ${word}`} width={W} height={66} />,
+        ...byWho
+          .of(a)
+          .map(c => <Svg key={`cmd-${c.id}`} source={commandSvg(W, c, cmdAt, SUB_INSET)} alt={commandAlt(c, cmdAt)} width={W} height={CMD_H} />),
+      ]
       return (
         <Box flexDirection="column">
           {/* The grid sizes the pane; the content is placed over it, as an
@@ -2165,18 +2409,13 @@ export const register: Register = (on, options) => {
             {toggleCompact}
             {isEmpty && <Text dimColor>{s.empty}</Text>}
             {running.length > 0 && section('h-run', `${s.running} · ${running.length}`)}
-            {running.map(a => (
-              <Svg key={a.id} source={agentSvg(W, a, at)} alt={`${a.description}: ${modelName(a.model)}, ${s.isRunning}`} width={W} height={66} />
-            ))}
+            {running.flatMap(a => agentCard(a, s.isRunning))}
             {runningCmds.length > 0 && section('h-cmd', `${s.commands} · ${runningCmds.length}`)}
             {runningCmds.map(c => (
               <Svg key={`cmd-${c.id}`} source={commandSvg(W, c, cmdAt)} alt={commandAlt(c, cmdAt)} width={W} height={CMD_H} />
             ))}
             {finishedCount > 0 && toggleDone}
-            {!p.isDoneCollapsed &&
-              finished.map(a => (
-                <Svg key={a.id} source={agentSvg(W, a, at)} alt={`${a.description}: ${modelName(a.model)}, ${s.isFinished}`} width={W} height={66} />
-              ))}
+            {!p.isDoneCollapsed && finished.flatMap(a => agentCard(a, s.isFinished))}
             {!p.isDoneCollapsed &&
               finishedCmds.map(c => (
                 <Svg key={`cmd-${c.id}`} source={commandSvg(W, c, cmdAt)} alt={commandAlt(c, cmdAt)} width={W} height={CMD_H} />
@@ -2227,20 +2466,23 @@ export const register: Register = (on, options) => {
     }
 
     // A shell command: its words, its state and its time, as text.
-    const cmdRow = (c: BgCommand) => (
+    // A subagent's own command is moved in under its card, after a thin corner.
+    const cmdRow = (c: BgCommand, isSub = false) => (
       <Box key={`cmd-${c.id}`} flexDirection="column" marginBottom={1}>
         <Box flexDirection="row" gap={1}>
+          {isSub && <Text dimColor>{isRtl() ? '┘' : '└'}</Text>}
           <Text color={commandColor(c)}>▸</Text>
           <Text bold wrap="truncate-end">
-            {c.title || s.command}
+            {commandTitle(c)}
           </Text>
         </Box>
         <Text dimColor wrap="truncate-end">
-          {'  '}
+          {isSub ? '    ' : '  '}
           <Text color={commandColor(c)}>{commandState(c)}</Text> · {fmtTime(commandElapsed(c, cmdAt))}
         </Text>
       </Box>
     )
+    const agentRows = (a: AgentRun) => [row(a), ...byWho.of(a).map(c => cmdRow(c, true))]
 
     return (
       <Box flexDirection="column">
@@ -2270,12 +2512,12 @@ export const register: Register = (on, options) => {
           <Box flexDirection="column" marginTop={1}>
             {isEmpty && <Text dimColor>{s.empty}</Text>}
             {running.length > 0 && <Text dimColor>{s.running} · {running.length}</Text>}
-            {running.map(row)}
+            {running.flatMap(agentRows)}
             {runningCmds.length > 0 && <Text dimColor>{s.commands} · {runningCmds.length}</Text>}
-            {runningCmds.map(cmdRow)}
+            {runningCmds.map(c => cmdRow(c))}
             {finishedCount > 0 && toggleDone}
-            {!p.isDoneCollapsed && finished.map(row)}
-            {!p.isDoneCollapsed && finishedCmds.map(cmdRow)}
+            {!p.isDoneCollapsed && finished.flatMap(agentRows)}
+            {!p.isDoneCollapsed && finishedCmds.map(c => cmdRow(c))}
             {planned.length > 0 && <Text dimColor>{s.planned} · {planned.length}</Text>}
             {planned.map(pl => {
               const tier = pl.tier in TIER_COLOR ? pl.tier : 'other'
