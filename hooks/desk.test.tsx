@@ -671,13 +671,19 @@ test('a new message from the person takes the old list off the bar, finished or 
   await plan(finished)
   expect(await bar($)).toContain('Done')
   await message($, 'make the tabs blue')
-  expect(await bar($)).toBe('engine')
+  // The old list is gone; the bar shows the message at once, until the chat's list comes.
+  let first = await bar($)
+  expect(first).toContain('make the tabs blue')
+  expect(first).toContain('Working')
+  expect(first).not.toContain('Tell the user')
 
   await plan(open)
   expect(await bar($)).toContain('Tell the user')
   // Also from the phone, through Remote Control.
   await message($, 'and the buttons too', { kind: 'bridge' })
-  expect(await bar($)).toBe('engine')
+  first = await bar($)
+  expect(first).toContain('and the buttons too')
+  expect(first).not.toContain('Tell the user')
 
   await plan([{ text: 'Make the tabs blue', status: 'in_progress' }, { text: 'Tell the user', status: 'pending' }])
   const shown = await bar($)
@@ -708,7 +714,9 @@ test('a finished background job, a message from another session, a slash command
   expect(await bar($)).toContain('Tell the user')
   // The message's own turn then takes the list off.
   await $.turn.start({ text: 'go on', turnId: 'main' } as never)
-  expect(await bar($)).toBe('engine')
+  const taken = await bar($)
+  expect(taken).toContain('go on')
+  expect(taken).not.toContain('Tell the user')
 })
 
 test('a message typed while the chat works keeps the list while the running turn takes it in, and takes it off when it starts a turn of its own', async ($, on) => {
@@ -717,7 +725,9 @@ test('a message typed while the chat works keeps the list while the running turn
   await $.prompt.submit({ text: 'also check the menu', origin: { kind: 'composer' }, wait: false, turnId: 'running' } as never)
   expect(await bar($)).toContain('Tell the user')
   await $.turn.start({ text: 'also check the menu', turnId: 'next' } as never)
-  expect(await bar($)).toBe('engine')
+  const taken = await bar($)
+  expect(taken).toContain('also check the menu')
+  expect(taken).not.toContain('Tell the user')
 })
 
 test('after a new message TaskCreate starts a new list, and a change to the old list brings it back', async ($, on) => {
@@ -726,7 +736,9 @@ test('after a new message TaskCreate starts a new list, and a change to the old 
   await $.tool.call({ tool: 'TaskCreate', subject: 'Old two', description: 'x' } as never)
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'in_progress' } as never)
   await message($, 'something new')
-  expect(await bar($)).toBe('engine')
+  const row = await bar($)
+  expect(row).toContain('something new')
+  expect(row).not.toContain('Old one')
   await $.tool.call({ tool: 'TaskCreate', subject: 'New one', description: 'x' } as never)
   let shown = await bar($)
   expect(shown).toContain('Tasks 0/1')
@@ -743,10 +755,12 @@ test('after a new message TaskCreate starts a new list, and a change to the old 
   // Wrapping up a list that is off the bar does not bring it back.
   await message($, 'thanks')
   await $.tool.call({ tool: 'mcp__ccd_turn__wrap_up', recap: 'done' } as never)
-  expect(await bar($)).toBe('engine')
+  const after = await bar($)
+  expect(after).toContain('thanks')
+  expect(after).not.toContain('Done')
 })
 
-test('inside Le Fluff a finished list stays until a new message, which hands over an empty band at once', async ($, on) => {
+test("inside Le Fluff a finished list stays until a new message, which hands over the message's row at once", async ($, on) => {
   const written: { path: string; text: string }[] = []
   on('fs.write', async (_, e) => {
     if (e.path.replace(/\\/g, '/').endsWith('/progress-desk.json')) written.push({ path: e.path, text: e.text })
@@ -760,7 +774,7 @@ test('inside Le Fluff a finished list stays until a new message, which hands ove
   expect(band().rows[0]!.alt).toContain('Done')
   // No look of the clock in between: the band is written at the message.
   await message($, 'next thing')
-  expect(band().rows).toEqual([])
+  expect(band().rows.map(row => row.alt)).toEqual(['next thing: Working, 0%'])
 })
 
 test('/clear starts with an empty bar, and the list of the conversation before is gone; an exit leaves it', async ($, on) => {
@@ -871,7 +885,9 @@ test('in the desktop app a message clears the bar too: it comes through the Agen
   await $.tool.call({ tool: LIST, items } as never)
   expect(await bar($)).toContain('Tasks 0/4')
   await message($, 'something new', { kind: 'sdk' })
-  expect(await bar($)).toBe('engine')
+  const row = await bar($)
+  expect(row).toContain('something new')
+  expect(row).not.toContain('Tasks 0/4')
 })
 
 test('in the desktop app the mod offers no list tool of its own, the bar follows the desktop list, and no reminder names the missing tool', async ($, on) => {
@@ -1048,6 +1064,71 @@ test('inside Le Fluff the band moves with the clock, and is written only when th
   const count = written.length
   await clock.advance(60_000)
   expect(written.length).toBe(count)
+})
+
+test('as soon as the chat starts on a message the bar shows it and moves, and its list takes over without going back', async ($, on) => {
+  const clock = await session($, on)
+  await message($, 'fix the sound in the menu')
+  let shown = await bar($)
+  expect(shown).toContain('fix the sound in the menu')
+  expect(shown).toContain('Working')
+  expect(await percent($)).toBe(0)
+  await clock.advance(30_000)
+  const early = await percent($)
+  expect(early).toBeGreaterThanOrEqual(8)
+  expect(early).toBeLessThanOrEqual(12)
+  // Its list of 4 takes over: the time so far counts for its first step, and it is no change of plan.
+  const said = (await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(0) } as never)) as { result?: unknown }
+  expect(String(said.result)).toBe('Drawn: 0 of 4 steps done.')
+  shown = await bar($)
+  expect(shown).toContain('Tasks 0/4')
+  expect(shown).toContain('Read')
+  expect(await percent($)).toBe(early)
+})
+
+test('a request that sends no list is Done with its answer', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on)
+  await message($, 'what does this button do')
+  await clock.advance(5000)
+  expect(await bar($)).toContain('Working')
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  const shown = await bar($)
+  expect(shown).toContain('what does this button do')
+  expect(shown).toContain('Done')
+  expect(await percent($)).toBe(100)
+  // Outside Le Fluff it goes 20 seconds after the answer, as a finished list does.
+  await clock.advance(21_000)
+  expect(await bar($)).toBe('engine')
+})
+
+test('a turn that starts with no message and no list, such as a finished background job, says Carrying on', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  await session($, on)
+  await message($, '<task-notification>the test ended</task-notification>', { kind: 'task-notification' })
+  expect(await bar($)).toContain('Carrying on')
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  // A Done row of an earlier message makes way for it too.
+  await message($, '<task-notification>another one ended</task-notification>', { kind: 'task-notification' })
+  const shown = await bar($)
+  expect(shown).toContain('Carrying on')
+  expect(shown).toContain('Working')
+})
+
+test("inside Le Fluff the message's row is no list on the helper card", async ($, on) => {
+  const progress: string[] = []
+  on('fs.write', async (_, e) => {
+    if (e.path.replace(/\\/g, '/').endsWith('/progress.json')) progress.push(e.text)
+
+    return { value: undefined } as never
+  })
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\helper-1' })
+  const steps = () => (JSON.parse(progress.at(-1)!) as { steps: unknown }).steps
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open } as never)
+  await clock.advance(1000)
+  expect(steps()).not.toBeNull()
+  await message($, 'look at the menu')
+  expect(steps()).toBeNull()
 })
 
 test("a subagent's own list stays off the bar, and the panel shows what it is doing", async ($, on) => {

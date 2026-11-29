@@ -13,6 +13,7 @@ const panel = atom({ plugin: 'progress-desk', key: 'panel' } as const, {
 })
 const now = atom({ plugin: 'progress-desk', key: 'now' } as const, 0)
 const plan = atom({ plugin: 'progress-desk', key: 'plan' } as const, [])
+const work = atom({ plugin: 'progress-desk', key: 'work' } as const, { isTurnOn: false, workedMs: 0, tickAt: 0, isWorking: false })
 const commands = atom({ plugin: 'progress-desk', key: 'commands' } as const, [])
 const shownInLeFluff = atom({ plugin: 'progress-desk', key: 'shownInLeFluff' } as const, 0)
 
@@ -29,6 +30,9 @@ const STEP_GUESS_MS = 75_000
 const STEP_GUESS_MIN_MS = 10_000
 const STEP_CAP = 0.9
 const STEP_PACE = 1.5
+// The bar a turn starts with while the chat has sent no list: the first words of the message, moved by the clock as
+// the first step of a list of 4, the usual size, so the chat's list takes over without the bar going back much.
+const ROW_STEPS = 4
 const ACCENT = '#8f8cf4'
 const DONE = '#5fbf8f'
 
@@ -62,6 +66,8 @@ const STRINGS = {
     closed: 'Agents panel closed.',
     done: 'Done',
     finishing: 'Finishing',
+    working: 'Working',
+    carryingOn: 'Carrying on',
     plan: 'Plan',
     design: 'Design',
     tasks: 'Tasks',
@@ -108,6 +114,8 @@ const STRINGS = {
     closed: 'Панель агентов закрыта.',
     done: 'Готово',
     finishing: 'Завершение',
+    working: 'В работе',
+    carryingOn: 'Продолжаю',
     plan: 'План',
     design: 'Дизайн',
     tasks: 'Задачи',
@@ -154,6 +162,8 @@ const STRINGS = {
     closed: 'חלונית הסוכנים נסגרה.',
     done: 'הושלם',
     finishing: 'לקראת סיום',
+    working: 'בעבודה',
+    carryingOn: 'ממשיך',
     plan: 'תכנון',
     design: 'עיצוב',
     tasks: 'משימות',
@@ -302,7 +312,7 @@ const fromTaskUpdate = (prev: PlanStep[], args: Args, isHidden: boolean): PlanSt
 // Whether a whole list sent while another one is on the bar has other steps and no new step done. A list after a
 // finished one, or after the bar went off at a new message, is a new task, not a change.
 const isReplan = (before: Flow | null, prev: PlanStep[], steps: PlanStep[]): boolean => {
-  if (!before || before.isFinished || before.isFinishing) return false
+  if (!before || before.isFinished || before.isFinishing || before.isRow) return false
   const done = (list: PlanStep[]) => list.filter(step => step.status === 'completed').length
   const words = (list: PlanStep[]) => list.map(step => step.text).join('\n')
   return done(steps) <= done(prev) && words(steps) !== words(prev)
@@ -352,6 +362,9 @@ const toFlow = (steps: PlanStep[]): Flow | null => {
 // The step clock of a list that was just sent: a new list starts it; a tick notes how long the ticked steps took,
 // and starts it again for the next step. A list from before a reload, whose clock this process never ran, starts over.
 const timeSteps = (before: Flow | null, f: Flow, worked: number): Flow => {
+  if (before?.isRow && !before.isFinished && before.startedAt !== undefined && before.startedAt <= worked) {
+    return { ...f, startedAt: before.startedAt, stepsMs: [], guessMs: STEP_GUESS_MS }
+  }
   if (!before || before.isFinished || before.isFinishing || before.startedAt === undefined || before.startedAt > worked) {
     return { ...f, startedAt: worked, stepsMs: [], guessMs: STEP_GUESS_MS }
   }
@@ -377,10 +390,13 @@ const moving = (f: Flow, worked: number): Flow => {
 // Counts the working time up to now, and notes whether the chat works from now on.
 async function workClock($: EngineInterface): Promise<void> {
   const at = await $.clock.now()
+  const wasWorking = isWorkingNow
   if (isWorkingNow && workTickAt) workedMs += Math.max(0, at - workTickAt)
   workTickAt = at
   const isBusy = (await read($, agents)).some(a => a.status === 'running') || (await read($, commands)).some(c => c.status === 'running')
   isWorkingNow = isTurnOn || isBusy
+  // Kept in the session's state, so a reload of the mod goes on where it was; written only while something counts.
+  if (wasWorking || isWorkingNow) await update($, work, () => ({ isTurnOn, workedMs, tickAt: workTickAt, isWorking: isWorkingNow }))
 }
 
 let holdTimer: { cancel: () => void } | null = null
@@ -397,6 +413,45 @@ async function applySteps($: EngineInterface, steps: PlanStep[]): Promise<void> 
   holdTimer = null
   // Inside a Le Fluff that draws this mod's buttons, a finished list stays until its ✕ is pressed there.
   if (shown?.isFinished && !hasButtons) {
+    holdTimer = $.clock.after(HOLD_MS, () => {
+      holdTimer = null
+      void update($, flow, () => null)
+    })
+  }
+}
+
+// The bar of a turn while the chat has sent no list: shown at once, also in Le Fluff's band, and moved by the clock.
+async function showRow($: EngineInterface, title: string): Promise<void> {
+  holdTimer?.cancel()
+  holdTimer = null
+  const at = await $.clock.now()
+  const row: Flow = {
+    title: clip(title, MAX_TITLE),
+    total: ROW_STEPS,
+    done: 0,
+    running: 1,
+    phase: 'delegate',
+    isFinished: false,
+    tasks: [],
+    isRow: true,
+    startedAt: workedAt(at),
+    stepsMs: [],
+    guessMs: STEP_GUESS_MS,
+  }
+  await update($, flow, () => row)
+  await update($, now, () => at)
+  if (leFluff) {
+    await handOver($)
+    await writeProgress($)
+  }
+}
+
+// A turn that sent no list is Done with its answer, as a list is.
+async function finishRow($: EngineInterface, f: Flow): Promise<void> {
+  await update($, flow, () => ({ ...f, done: f.total, running: 0, isFinished: true }))
+  holdTimer?.cancel()
+  holdTimer = null
+  if (!hasButtons) {
     holdTimer = $.clock.after(HOLD_MS, () => {
       holdTimer = null
       void update($, flow, () => null)
@@ -455,6 +510,7 @@ const label = (f: Flow): string => {
   const s = tr()
   if (f.isFinished) return s.done
   if (f.isFinishing) return s.finishing
+  if (f.isRow) return s.working
   if (f.phase === 'plan') return s.plan
   if (f.phase === 'design') return s.design
   const count = f.total ? `${f.done}/${f.total}` : `${f.running} ${s.busy}`
@@ -1430,7 +1486,7 @@ async function writeProgress($: EngineInterface): Promise<void> {
   const shown = list.findIndex(step => step.status === 'in_progress')
   const next = shown >= 0 ? shown : list.findIndex(step => step.status === 'pending')
   const body = {
-    steps: f ? { done: f.done, total: f.total, at: (next >= 0 ? next : list.length - 1) + 1, now: f.title } : null,
+    steps: f && !f.isRow ? { done: f.done, total: f.total, at: (next >= 0 ? next : list.length - 1) + 1, now: f.title } : null,
     activity: me.activity,
     contextPct: me.contextMax ? Math.min(100, Math.round((me.contextTokens / me.contextMax) * 100)) : 0,
     tokens: Math.round(me.tokens),
@@ -1702,10 +1758,12 @@ export const register: Register = (on, options) => {
     Object.assign(me, { started: leFluff ? await $.clock.now() : 0, tokens: 0, costUsd: 0, contextTokens: 0, contextMax: 0, activity: '' })
     const started = await next(e)
     isNewTask = false
-    isTurnOn = false
-    workedMs = 0
-    workTickAt = 0
-    isWorkingNow = false
+    // A reload goes on with the turn and the working time where they were; a new process starts with none.
+    const worked = await read($, work)
+    isTurnOn = worked.isTurnOn
+    workedMs = worked.workedMs
+    workTickAt = worked.tickAt
+    isWorkingNow = worked.isWorking
     lang = await detectLang($, options.language)
     inDesktop = (await $.env.get('CLAUDE_CODE_ENTRYPOINT').catch(() => undefined)) === 'claude-desktop'
     hasDesktopList = false
@@ -1845,7 +1903,7 @@ export const register: Register = (on, options) => {
     if (outcome?.deny === undefined && !outcome?.isError) {
       const before = await read($, flow)
       const prev = await read($, plan)
-      const steps = nextSteps(tool, prev, args, outcome?.result, before === null)
+      const steps = nextSteps(tool, prev, args, outcome?.result, before === null || !!before.isRow)
       if (steps) await applySteps($, steps)
       // Only a whole list can jump; TaskCreate adds one step, and the desktop's changes tick steps off.
       const isWhole = tool === 'TodoWrite' || (tool === PLAN_TOOL && Array.isArray(args.items))
@@ -1876,10 +1934,13 @@ export const register: Register = (on, options) => {
     // A turn that starts with a person's message; a continuation starts with none.
     if (isNewTask && e.text !== '') {
       isNewTask = false
-      await hideBar($)
-    } else if ((await read($, flow))?.isFinished) {
+      // The list of the task before goes; the bar shows this message at once, until the chat's list comes.
+      await showRow($, oneLine(e.text))
+    } else {
+      const f = await read($, flow)
       // A list that was Done and is kept for this turn, as for a finished background job: the chat works on it again.
-      await applySteps($, await read($, plan))
+      if (f?.isFinished && !f.isRow) await applySteps($, await read($, plan))
+      else if (!f || (f.isRow && f.isFinished)) await showRow($, tr().carryingOn)
     }
     return next(e)
   })
@@ -2001,8 +2062,10 @@ export const register: Register = (on, options) => {
     } else {
       isTurnOn = false
       await workClock($)
-      // The main chat's answer is done: a list with every step ticked is Done now.
-      if ((await read($, flow))?.isFinishing) await applySteps($, await read($, plan))
+      // The main chat's answer is done: a list with every step ticked is Done now, and so is a turn that sent no list.
+      const f = await read($, flow)
+      if (f?.isFinishing) await applySteps($, await read($, plan))
+      else if (f?.isRow && !f.isFinished) await finishRow($, f)
       // Nothing is going on now.
       if (leFluff) me.activity = ''
     }

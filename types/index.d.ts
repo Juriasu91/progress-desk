@@ -32,6 +32,8 @@ export type Flow = {
   guessMs?: number
   /** Only while drawn: the part of the step in front that the clock has filled, 0 to 0.9. */
   fill?: number
+  /** The bar of a turn while the chat has sent no list: the first words of its message, or Carrying on. */
+  isRow?: boolean
   tasks: PlannedTask[]
 }
 
@@ -75,6 +77,14 @@ export type BgCommand = {
   file: string
 }
 
+/** The chat's working time, kept in the session's state so a reload of the mod goes on where it was. */
+export type Work = {
+  isTurnOn: boolean
+  workedMs: number
+  tickAt: number
+  isWorking: boolean
+}
+
 export type Panel = {
   isCompact: boolean
   isDoneCollapsed: boolean
@@ -91,6 +101,8 @@ declare module 'claude-code' {
       panel: Panel
       now: number
       plan: PlanStep[]
+      /** The main chat's turn and working time (see Work). */
+      work: Work
       /**
        * Inside Le Fluff, where the panel is handed over as drawings instead of opened as a pane:
        * when it was opened, so each opening has its own number; 0 while it is closed.
