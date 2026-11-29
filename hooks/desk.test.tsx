@@ -1066,7 +1066,7 @@ test('inside Le Fluff the band moves with the clock, and is written only when th
   expect(written.length).toBe(count)
 })
 
-test('as soon as the chat starts on a message the bar shows it and moves, and its list takes over without going back', async ($, on) => {
+test('as soon as the chat starts on a message the bar shows it and moves, and its list then shows its own place', async ($, on) => {
   const clock = await session($, on)
   await message($, 'fix the sound in the menu')
   let shown = await bar($)
@@ -1078,13 +1078,15 @@ test('as soon as the chat starts on a message the bar shows it and moves, and it
   const early = await percent($)
   expect(early).toBeGreaterThanOrEqual(22)
   expect(early).toBeLessThanOrEqual(26)
-  // Its list of 4 takes over from where the bar stood, and it is no change of plan.
+  // Its list of 4 takes over and shows its own place: the 10 seconds count for its first step. No change of plan.
   const said = (await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(0) } as never)) as { result?: unknown }
   expect(String(said.result)).toBe('Drawn: 0 of 4 steps done.')
   shown = await bar($)
   expect(shown).toContain('Tasks 0/4')
   expect(shown).toContain('Read')
-  expect(await percent($)).toBe(early)
+  const own = await percent($)
+  expect(own).toBeGreaterThanOrEqual(3)
+  expect(own).toBeLessThanOrEqual(5)
 })
 
 test('a request without a list fills the whole bar with the time such a turn takes: a third at 15 seconds, most at 48', async ($, on) => {
@@ -1106,17 +1108,21 @@ test('a request without a list fills the whole bar with the time such a turn tak
   expect(await percent($)).toBe(100)
 })
 
-test('a list that comes late goes back at most to half of the bar, and fills the rest step by step', async ($, on) => {
+test('a list that comes late shows its own place, so 0 of 4 stays under a quarter and the count and the bar agree', async ($, on) => {
   const clock = await session($, on)
   await message($, 'make the menu faster')
   await clock.advance(60_000)
   expect(await percent($)).toBeGreaterThan(70)
   await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(0) } as never)
-  expect(await percent($)).toBe(50)
+  // The minute counts for its first step, of a 75-second guess.
+  let p = await percent($)
+  expect(p).toBeGreaterThanOrEqual(14)
+  expect(p).toBeLessThanOrEqual(17)
+  await clock.advance(30 * 60_000)
+  expect(await percent($)).toBeLessThan(25)
   await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(1) } as never)
-  const p = await percent($)
-  expect(p).toBeGreaterThanOrEqual(62)
-  expect(p).toBeLessThanOrEqual(63)
+  p = await percent($)
+  expect(p).toBe(25)
   await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(4) } as never)
   expect(await percent($)).toBe(100)
 })
@@ -1164,6 +1170,60 @@ test("inside Le Fluff the message's row is no list on the helper card", async ($
   expect(steps()).not.toBeNull()
   await message($, 'look at the menu')
   expect(steps()).toBeNull()
+})
+
+test('inside Le Fluff the chat hands its bar over as drawn, with the clock, for the helper card and the phone', async ($, on) => {
+  const handed = folder(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\helper-1' })
+  type Bar = { percent: number; now: string; label: string } | null
+  const bar = () => (handed.progress() as unknown as { bar: Bar }).bar
+  await clock.advance(1000)
+  expect(bar()).toBeNull()
+  await message($, 'look at the menu')
+  expect(bar()).toEqual({ percent: 0, now: 'look at the menu', label: 'Working' })
+  await clock.advance(15_000)
+  const moved = bar()!
+  expect(moved.percent).toBeGreaterThanOrEqual(30)
+  expect(moved.percent).toBeLessThanOrEqual(38)
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(1) } as never)
+  await clock.advance(1000)
+  expect(bar()).toMatchObject({ now: 'Fix', label: 'Tasks 1/4' })
+  expect(bar()!.percent).toBeGreaterThanOrEqual(25)
+})
+
+test("a helper card draws the helper's own bar, which moves with its clock, and says Working for a turn without a list", async ($, on) => {
+  const handed = folder(on)
+  const files = leFluffFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  const progress = (more: Record<string, unknown> = {}) => ({
+    steps: null,
+    bar: { percent: 40, now: 'fix the menu', label: 'Working' },
+    activity: '',
+    contextPct: 12,
+    tokens: 1000,
+    costUsd: 0,
+    started: Date.parse('2026-11-09T11:59:00Z'),
+    updated: Date.parse('2026-11-09T11:59:30Z'),
+    ...more,
+  })
+  files.set([helper({ progress: progress() })])
+  await clock.advance(1000)
+  let card = handed().panel!.rows.find(row => row.press)!
+  expect(card.alt).toBe('Le Fluff: step 5 - sub 1: Sonnet 5.5 · high, Working, Working: fix the menu')
+  expect(card.svg).toContain('>Working: fix the menu<')
+  // 40% of the 376 pixels of its length, in the card's colour.
+  expect(card.svg).toContain('width="150" height="4" rx="2" fill="#8f8cf4"')
+  // With a list, the line names its step and the bar is the helper's own, past its count.
+  files.set([helper({ progress: progress({ steps: { done: 1, total: 4, at: 2, now: 'Fix' }, bar: { percent: 31, now: 'Fix', label: 'Tasks 1/4' } }) })])
+  await clock.advance(1000)
+  card = handed().panel!.rows.find(row => row.press)!
+  expect(card.svg).toContain('>Step 2 of 4: Fix<')
+  expect(card.svg).toContain('width="117" height="4" rx="2" fill="#8f8cf4"')
+  // A bar that is not one is left out.
+  files.set([helper({ progress: progress({ bar: { percent: 900, now: 'x'.repeat(500), label: 7 } }) })])
+  await clock.advance(1000)
+  card = handed().panel!.rows.find(row => row.press)!
+  expect(card.svg).toContain('width="376" height="4" rx="2" fill="#8f8cf4"')
 })
 
 test("a subagent's own list stays off the bar, and the panel shows what it is doing", async ($, on) => {

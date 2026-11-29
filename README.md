@@ -2,7 +2,7 @@
 
 A mod for Claude Code:
 
-- **Progress bar above the prompt** that follows the chat's to-do list, in every chat. A new message from you takes the old list off the bar, until the chat sends the list for that message. While the chat still works after its last step, the bar says Finishing; Done comes when its answer is done. In the desktop app the bar follows the desktop's own to-do list. Inside the step in front the bar moves on with the time the chat works on it, guessed from its earlier steps; the step fills at its tick. As soon as the chat starts on a message, the bar shows the message's first words and moves, until the chat sends its list; a request without a list is Done with its answer.
+- **Progress bar above the prompt** that follows the chat's to-do list, in every chat. A new message from you takes the old list off the bar, until the chat sends the list for that message. While the chat still works after its last step, the bar says Finishing; Done comes when its answer is done. In the desktop app the bar follows the desktop's own to-do list. Inside the step in front the bar moves on with the time the chat works on it, guessed from its earlier steps; the step fills at its tick. As soon as the chat starts on a message, the bar shows the message's first words and moves, until the chat sends its list; a request without a list is Done with its answer. Inside Le Fluff the bar, as drawn, also goes to the card of a helper chat and to the page for the phone.
 - **Live agents panel** (`/desk`) showing what each subagent is doing, and a card for each shell command the chat runs in the background (running, done, failed with its exit code, or stopped).
 
 ## Install

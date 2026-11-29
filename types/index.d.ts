@@ -34,8 +34,6 @@ export type Flow = {
   fill?: number
   /** The bar of a turn while the chat has sent no list: the first words of its message, or Carrying on. */
   isRow?: boolean
-  /** The part of the bar (0 to 0.5) a message's bar had filled when this list took over from it; the list fills the rest. */
-  base?: number
   tasks: PlannedTask[]
 }
 

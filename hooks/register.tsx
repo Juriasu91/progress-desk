@@ -32,10 +32,9 @@ const STEP_CAP = 0.9
 const STEP_PACE = 1.5
 // The bar a turn starts with while the chat has sent no list: the first words of the message, moved by the clock
 // over the whole bar against 48 seconds, the middle time of a turn without a list in the author's chats (2026-11-29).
-// A list that comes then goes on from where the bar stood, at most from half, and fills the rest: most lists come
-// in the first 15 seconds, so the bar does not go back.
+// A list that comes then shows its own place, the time since the message counting for its first step, so the count
+// and the bar always agree ("0 of 5" stays under a fifth); the bar can go back once, when the list comes.
 const ROW_GUESS_MS = 48_000
-const ROW_BASE_MAX = 0.5
 const ACCENT = '#8f8cf4'
 const DONE = '#5fbf8f'
 
@@ -365,9 +364,8 @@ const toFlow = (steps: PlanStep[]): Flow | null => {
 // The step clock of a list that was just sent: a new list starts it; a tick notes how long the ticked steps took,
 // and starts it again for the next step. A list from before a reload, whose clock this process never ran, starts over.
 const timeSteps = (before: Flow | null, f: Flow, worked: number): Flow => {
-  if (before?.isRow && !before.isFinished) {
-    const stood = before.startedAt !== undefined && before.startedAt <= worked ? moving(before, worked).fill ?? 0 : 0
-    return { ...f, startedAt: worked, stepsMs: [], guessMs: STEP_GUESS_MS, base: Math.min(ROW_BASE_MAX, stood) }
+  if (before?.isRow && !before.isFinished && before.startedAt !== undefined && before.startedAt <= worked) {
+    return { ...f, startedAt: before.startedAt, stepsMs: [], guessMs: STEP_GUESS_MS }
   }
   if (!before || before.isFinished || before.isFinishing || before.startedAt === undefined || before.startedAt > worked) {
     return { ...f, startedAt: worked, stepsMs: [], guessMs: STEP_GUESS_MS }
@@ -381,7 +379,7 @@ const timeSteps = (before: Flow | null, f: Flow, worked: number): Flow => {
     startedAt = worked
   } else if (ticked < 0) startedAt = worked
   const guessMs = stepsMs.length ? Math.max(STEP_GUESS_MIN_MS, stepsMs.reduce((a, b) => a + b, 0) / stepsMs.length) : STEP_GUESS_MS
-  return { ...f, startedAt, stepsMs, guessMs, base: before.base }
+  return { ...f, startedAt, stepsMs, guessMs }
 }
 
 // The flow as it is drawn now: how far the clock moved the step in front.
@@ -521,12 +519,8 @@ const label = (f: Flow): string => {
   return `${f.phase === 'review' ? s.review : s.tasks} ${count}`
 }
 
-// The part of the bar up to step `n` of the list (fractions too): a list that took over from a message's bar fills
-// what that bar had left.
-const partOf = (f: Flow, n: number): number => {
-  const base = f.base ?? 0
-  return f.total ? base + ((1 - base) * Math.min(f.total, n)) / f.total : 0
-}
+// The part of the bar up to step `n` of the list, fractions too.
+const partOf = (f: Flow, n: number): number => (f.total ? Math.min(f.total, n) / f.total : 0)
 
 const ratio = (f: Flow): number => (f.isFinished || f.isFinishing ? 1 : partOf(f, f.done + (f.fill ?? 0)))
 
@@ -1095,6 +1089,8 @@ ${mark}
 // How far a helper chat is, as the progress-desk of that chat wrote it (see writeProgress) and Le Fluff handed on.
 type HelperProgress = {
   steps: { done: number; total: number; at: number; now: string } | null
+  /** The helper's bar as it draws it, with the clock; null from a progress-desk older than it. */
+  bar: { percent: number; now: string; label: string } | null
   activity: string
   contextPct: number
   tokens: number
@@ -1130,7 +1126,8 @@ const helperState = (h: HelperChat): string => {
 const stepLine = (p: HelperProgress): string => {
   const s = tr()
   const steps = p.steps
-  if (!steps) return ''
+  // A turn without a list: "Working: fix the menu", or "Done: …" once its answer is done.
+  if (!steps) return p.bar ? `${p.bar.label}: ${p.bar.now}` : ''
   if (steps.done >= steps.total) return `${s.allStepsDone} (${steps.total}/${steps.total})`
   return `${s.step} ${steps.at} ${s.of} ${steps.total}${steps.now ? `: ${steps.now}` : ''}`
 }
@@ -1182,8 +1179,9 @@ ${mark}
   const step = stepLine(p)
   const stepW = Math.max(0, textW - textWidth(stats, 11) - 12)
   const first = step || h.task
-  // Without steps the bar falls back to the context, drawn grey.
-  const ratioDone = p.steps && p.steps.total > 0 ? Math.min(1, p.steps.done / p.steps.total) : null
+  // The helper's own bar, which moves with its clock; from an older progress-desk its steps; without either the
+  // bar falls back to the context, drawn grey.
+  const ratioDone = p.bar ? p.bar.percent / 100 : p.steps && p.steps.total > 0 ? Math.min(1, p.steps.done / p.steps.total) : null
   const fillW = Math.round(textW * (ratioDone ?? p.contextPct / 100))
   return svg(
     W,
@@ -1446,8 +1444,11 @@ const progressOfHelper = (v: unknown): HelperProgress | null => {
   const done = Math.min(total, Math.round(within(raw?.done, MAX_TASKS)))
   const steps = raw && total > 0 ? { done, total, at: Math.max(1, Math.min(total, Math.round(within(raw.at, MAX_TASKS)) || done + 1)), now: words(raw.now, MAX_TITLE) } : null
   const started = within(p.started, 8.64e15)
+  const rawBar = p.bar && typeof p.bar === 'object' ? (p.bar as Record<string, unknown>) : null
+  const bar = rawBar ? { percent: Math.round(within(rawBar.percent, 100)), now: words(rawBar.now, MAX_TITLE), label: words(rawBar.label, 40) } : null
   return {
     steps,
+    bar,
     activity: words(p.activity, 120),
     contextPct: Math.round(within(p.contextPct, 100)),
     tokens: Math.round(within(p.tokens, 1e12)),
@@ -1496,8 +1497,12 @@ async function writeProgress($: EngineInterface): Promise<void> {
   const list = await read($, plan)
   const shown = list.findIndex(step => step.status === 'in_progress')
   const next = shown >= 0 ? shown : list.findIndex(step => step.status === 'pending')
+  const drawn = f && moving(f, workedAt(await $.clock.now()))
   const body = {
     steps: f && !f.isRow ? { done: f.done, total: f.total, at: (next >= 0 ? next : list.length - 1) + 1, now: f.title } : null,
+    // The bar as the row above the prompt draws it, with the clock: its percent, its words and its label. Le Fluff
+    // hands it to the card of this chat in the chat that opened it, and to the page for the phone.
+    bar: drawn ? { percent: Math.round(ratio(drawn) * 100), now: drawn.title, label: label(drawn) } : null,
     activity: me.activity,
     contextPct: me.contextMax ? Math.min(100, Math.round((me.contextTokens / me.contextMax) * 100)) : 0,
     tokens: Math.round(me.tokens),
