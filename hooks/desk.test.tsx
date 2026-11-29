@@ -1073,17 +1073,52 @@ test('as soon as the chat starts on a message the bar shows it and moves, and it
   expect(shown).toContain('fix the sound in the menu')
   expect(shown).toContain('Working')
   expect(await percent($)).toBe(0)
-  await clock.advance(30_000)
+  // Most lists come in the first 15 seconds; at 10 the bar is near a quarter.
+  await clock.advance(10_000)
   const early = await percent($)
-  expect(early).toBeGreaterThanOrEqual(8)
-  expect(early).toBeLessThanOrEqual(12)
-  // Its list of 4 takes over: the time so far counts for its first step, and it is no change of plan.
+  expect(early).toBeGreaterThanOrEqual(22)
+  expect(early).toBeLessThanOrEqual(26)
+  // Its list of 4 takes over from where the bar stood, and it is no change of plan.
   const said = (await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(0) } as never)) as { result?: unknown }
   expect(String(said.result)).toBe('Drawn: 0 of 4 steps done.')
   shown = await bar($)
   expect(shown).toContain('Tasks 0/4')
   expect(shown).toContain('Read')
   expect(await percent($)).toBe(early)
+})
+
+test('a request without a list fills the whole bar with the time such a turn takes: a third at 15 seconds, most at 48', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on)
+  await message($, 'rename the button')
+  await clock.advance(15_000)
+  let p = await percent($)
+  expect(p).toBeGreaterThanOrEqual(30)
+  expect(p).toBeLessThanOrEqual(38)
+  await clock.advance(33_000)
+  p = await percent($)
+  expect(p).toBeGreaterThanOrEqual(66)
+  expect(p).toBeLessThanOrEqual(72)
+  // Never full before its answer.
+  await clock.advance(30 * 60_000)
+  expect(await percent($)).toBeLessThanOrEqual(90)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  expect(await percent($)).toBe(100)
+})
+
+test('a list that comes late goes back at most to half of the bar, and fills the rest step by step', async ($, on) => {
+  const clock = await session($, on)
+  await message($, 'make the menu faster')
+  await clock.advance(60_000)
+  expect(await percent($)).toBeGreaterThan(70)
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(0) } as never)
+  expect(await percent($)).toBe(50)
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(1) } as never)
+  const p = await percent($)
+  expect(p).toBeGreaterThanOrEqual(62)
+  expect(p).toBeLessThanOrEqual(63)
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(4) } as never)
+  expect(await percent($)).toBe(100)
 })
 
 test('a request that sends no list is Done with its answer', async ($, on) => {

@@ -30,9 +30,12 @@ const STEP_GUESS_MS = 75_000
 const STEP_GUESS_MIN_MS = 10_000
 const STEP_CAP = 0.9
 const STEP_PACE = 1.5
-// The bar a turn starts with while the chat has sent no list: the first words of the message, moved by the clock as
-// the first step of a list of 4, the usual size, so the chat's list takes over without the bar going back much.
-const ROW_STEPS = 4
+// The bar a turn starts with while the chat has sent no list: the first words of the message, moved by the clock
+// over the whole bar against 48 seconds, the middle time of a turn without a list in the author's chats (2026-11-29).
+// A list that comes then goes on from where the bar stood, at most from half, and fills the rest: most lists come
+// in the first 15 seconds, so the bar does not go back.
+const ROW_GUESS_MS = 48_000
+const ROW_BASE_MAX = 0.5
 const ACCENT = '#8f8cf4'
 const DONE = '#5fbf8f'
 
@@ -362,8 +365,9 @@ const toFlow = (steps: PlanStep[]): Flow | null => {
 // The step clock of a list that was just sent: a new list starts it; a tick notes how long the ticked steps took,
 // and starts it again for the next step. A list from before a reload, whose clock this process never ran, starts over.
 const timeSteps = (before: Flow | null, f: Flow, worked: number): Flow => {
-  if (before?.isRow && !before.isFinished && before.startedAt !== undefined && before.startedAt <= worked) {
-    return { ...f, startedAt: before.startedAt, stepsMs: [], guessMs: STEP_GUESS_MS }
+  if (before?.isRow && !before.isFinished) {
+    const stood = before.startedAt !== undefined && before.startedAt <= worked ? moving(before, worked).fill ?? 0 : 0
+    return { ...f, startedAt: worked, stepsMs: [], guessMs: STEP_GUESS_MS, base: Math.min(ROW_BASE_MAX, stood) }
   }
   if (!before || before.isFinished || before.isFinishing || before.startedAt === undefined || before.startedAt > worked) {
     return { ...f, startedAt: worked, stepsMs: [], guessMs: STEP_GUESS_MS }
@@ -377,7 +381,7 @@ const timeSteps = (before: Flow | null, f: Flow, worked: number): Flow => {
     startedAt = worked
   } else if (ticked < 0) startedAt = worked
   const guessMs = stepsMs.length ? Math.max(STEP_GUESS_MIN_MS, stepsMs.reduce((a, b) => a + b, 0) / stepsMs.length) : STEP_GUESS_MS
-  return { ...f, startedAt, stepsMs, guessMs }
+  return { ...f, startedAt, stepsMs, guessMs, base: before.base }
 }
 
 // The flow as it is drawn now: how far the clock moved the step in front.
@@ -427,7 +431,7 @@ async function showRow($: EngineInterface, title: string): Promise<void> {
   const at = await $.clock.now()
   const row: Flow = {
     title: clip(title, MAX_TITLE),
-    total: ROW_STEPS,
+    total: 1,
     done: 0,
     running: 1,
     phase: 'delegate',
@@ -436,7 +440,7 @@ async function showRow($: EngineInterface, title: string): Promise<void> {
     isRow: true,
     startedAt: workedAt(at),
     stepsMs: [],
-    guessMs: STEP_GUESS_MS,
+    guessMs: ROW_GUESS_MS,
   }
   await update($, flow, () => row)
   await update($, now, () => at)
@@ -517,7 +521,14 @@ const label = (f: Flow): string => {
   return `${f.phase === 'review' ? s.review : s.tasks} ${count}`
 }
 
-const ratio = (f: Flow): number => (f.isFinished || f.isFinishing ? 1 : f.total ? Math.min(f.total, f.done + (f.fill ?? 0)) / f.total : 0)
+// The part of the bar up to step `n` of the list (fractions too): a list that took over from a message's bar fills
+// what that bar had left.
+const partOf = (f: Flow, n: number): number => {
+  const base = f.base ?? 0
+  return f.total ? base + ((1 - base) * Math.min(f.total, n)) / f.total : 0
+}
+
+const ratio = (f: Flow): number => (f.isFinished || f.isFinishing ? 1 : partOf(f, f.done + (f.fill ?? 0)))
 
 // Deterministic noise so the dither does not shimmer between redraws.
 const noise = (x: number, y: number): number => {
@@ -571,7 +582,7 @@ const rowSvg = (f: Flow, W: number, isWorking: boolean): string => {
   const color = f.isFinished ? DONE : ACCENT
   const y0 = (H - BAR_H) / 2
   const fillW = Math.round(BAR_W * ratio(f))
-  const runW = f.total ? Math.round((BAR_W * Math.min(f.total, f.done + f.running)) / f.total) : 0
+  const runW = Math.round(BAR_W * (f.isFinished ? 1 : partOf(f, f.done + f.running)))
   const dots: string[] = []
   // Positions are worked out left to right; right to left mirrors each box
   // inside the bar (`bx`) and across the row (`rx`). Text is never mirrored.
