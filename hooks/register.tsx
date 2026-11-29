@@ -53,6 +53,7 @@ const STRINGS = {
     opened: 'Agents panel opened.',
     closed: 'Agents panel closed.',
     done: 'Done',
+    finishing: 'Finishing',
     plan: 'Plan',
     design: 'Design',
     tasks: 'Tasks',
@@ -98,6 +99,7 @@ const STRINGS = {
     opened: 'Панель агентов открыта.',
     closed: 'Панель агентов закрыта.',
     done: 'Готово',
+    finishing: 'Завершение',
     plan: 'План',
     design: 'Дизайн',
     tasks: 'Задачи',
@@ -143,6 +145,7 @@ const STRINGS = {
     opened: 'חלונית הסוכנים נפתחה.',
     closed: 'חלונית הסוכנים נסגרה.',
     done: 'הושלם',
+    finishing: 'לקראת סיום',
     plan: 'תכנון',
     design: 'עיצוב',
     tasks: 'משימות',
@@ -219,6 +222,10 @@ let isNudged = false
 // another session and a slash command that starts no turn keep the list: they carry on the same work.
 const PERSON = new Set(['composer', 'bridge', 'channel', 'slack-ping'])
 let isNewTask = false
+
+// Whether the main chat's turn runs now. A list with every step ticked says Finishing while it runs, and Done
+// once the turn is over, so Done never shows while the chat still works.
+let isTurnOn = false
 
 const oneLine = (v: unknown): string => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '')
 const statusOf = (v: unknown): PlanStatus => (v === 'in_progress' || v === 'completed' ? v : 'pending')
@@ -299,7 +306,8 @@ const toFlow = (steps: PlanStep[]): Flow | null => {
     done,
     running,
     phase: 'delegate',
-    isFinished: done === steps.length,
+    isFinished: done === steps.length && !isTurnOn,
+    isFinishing: done === steps.length && isTurnOn,
     tasks: [],
   }
 }
@@ -371,6 +379,7 @@ const activity = (tool: string, args: Args): string => {
 const label = (f: Flow): string => {
   const s = tr()
   if (f.isFinished) return s.done
+  if (f.isFinishing) return s.finishing
   if (f.phase === 'plan') return s.plan
   if (f.phase === 'design') return s.design
   const count = f.total ? `${f.done}/${f.total}` : `${f.running} ${s.busy}`
@@ -1462,7 +1471,7 @@ async function handOver($: EngineInterface): Promise<void> {
   if (f !== null) {
     const list = await read($, agents)
     const crew = list.length + plannedOf(f, list).length
-    const isWorking = list.some(a => a.status === 'running') || (!f.isFinished && f.running > 0)
+    const isWorking = list.some(a => a.status === 'running') || (!f.isFinished && (f.running > 0 || !!f.isFinishing))
     const W = await rowWidth($)
     rows.push({
       svg: alwaysDark(rowSvg(f, W, isWorking)),
@@ -1616,6 +1625,8 @@ export const register: Register = (on, options) => {
     if (e.source !== 'clear' && e.source !== 'compact') seenHelpers.clear()
     Object.assign(me, { started: leFluff ? await $.clock.now() : 0, tokens: 0, costUsd: 0, contextTokens: 0, contextMax: 0, activity: '' })
     const started = await next(e)
+    isNewTask = false
+    isTurnOn = false
     lang = await detectLang($, options.language)
     await $.tool.register({
       name: 'plan',
@@ -1760,10 +1771,16 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.start', async ($, e, next) => {
-    // Only the main chat's turn that starts with a message; a continuation starts with none.
-    if (e.agentId === undefined && isNewTask && e.text !== '') {
+    // Only the main chat's turns.
+    if (e.agentId !== undefined) return next(e)
+    isTurnOn = true
+    // A turn that starts with a person's message; a continuation starts with none.
+    if (isNewTask && e.text !== '') {
       isNewTask = false
       await hideBar($)
+    } else if ((await read($, flow))?.isFinished) {
+      // A list that was Done and is kept for this turn, as for a finished background job: the chat works on it again.
+      await applySteps($, await read($, plan))
     }
     return next(e)
   })
@@ -1882,9 +1899,12 @@ export const register: Register = (on, options) => {
         }),
       )
       await update($, now, () => at)
-    } else if (leFluff) {
-      // The main chat's answer is done: nothing is going on now.
-      me.activity = ''
+    } else {
+      isTurnOn = false
+      // The main chat's answer is done: a list with every step ticked is Done now.
+      if ((await read($, flow))?.isFinishing) await applySteps($, await read($, plan))
+      // Nothing is going on now.
+      if (leFluff) me.activity = ''
     }
     return next(e)
   })
@@ -2116,7 +2136,7 @@ export const register: Register = (on, options) => {
     const { Box, Text, Button } = ui
     const list = await read($, agents)
     const crew = list.length + plannedOf(f, list).length
-    const isWorking = list.some(a => a.status === 'running') || (!f.isFinished && f.running > 0)
+    const isWorking = list.some(a => a.status === 'running') || (!f.isFinished && (f.running > 0 || !!f.isFinishing))
     const crewButton = (
       <Button key="desk-agents" label={`×${crew}`} plain onPress={() => void togglePane($)} />
     )

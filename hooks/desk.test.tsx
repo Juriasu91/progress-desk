@@ -783,6 +783,89 @@ test("the plan tool's description asks for the list first", async ($, on) => {
   expect(said).toContain('call this first, before your other tool calls')
 })
 
+test('every step ticked while the chat still works says Finishing, and Done comes when its turn is over', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on)
+  await message($, 'fix the tabs')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: finished } as never)
+  let shown = await bar($)
+  expect(shown).toContain('Finishing')
+  expect(shown).toContain('Tell the user')
+  expect(shown).not.toContain('Done')
+  // The chat still works: a commit after the last tick. No hold runs out while it works.
+  await $.tool.call({ tool: 'Bash', command: 'git commit' } as never)
+  await clock.advance(25_000)
+  expect(await bar($)).toContain('Finishing')
+  // A subagent's turn that ends is not the chat's.
+  await $.turn.complete({ agentId: 'a9', reason: 'answer', answer: 'x' } as never)
+  expect(await bar($)).toContain('Finishing')
+
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  shown = await bar($)
+  expect(shown).toContain('Done')
+  expect(shown).not.toContain('Finishing')
+  // Outside Le Fluff the finished bar goes 20 seconds after the answer.
+  await clock.advance(21_000)
+  expect(await bar($)).toBe('engine')
+})
+
+test('a list that is Done says Finishing again while the chat looks at a finished background job', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  await session($, on)
+  await message($, 'run the tests')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: finished } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  expect(await bar($)).toContain('Done')
+
+  await message($, '<task-notification>the app test ended</task-notification>', { kind: 'task-notification' })
+  expect(await bar($)).toContain('Finishing')
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  expect(await bar($)).toContain('Done')
+  // A list with a step still open stays as it is at the end of a turn.
+  await message($, 'next')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  const text = await bar($)
+  expect(text).toContain('Tasks 1/2')
+  expect(text).not.toContain('Finishing')
+})
+
+test('inside Le Fluff the band says Finishing while the chat works, then Done, which stays until ✕', async ($, on) => {
+  const written: { path: string; text: string }[] = []
+  on('fs.write', async (_, e) => {
+    if (e.path.replace(/\\/g, '/').endsWith('/progress-desk.json')) written.push({ path: e.path, text: e.text })
+
+    return { value: undefined } as never
+  })
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  const band = () => JSON.parse(written.at(-1)!.text) as { rows: { alt: string; svg: string }[] }
+  await message($, 'fix the tabs')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: finished } as never)
+  await clock.advance(1000)
+  expect(band().rows[0]!.alt).toBe('Tell the user: Finishing, 100%')
+  expect(band().rows[0]!.svg).toContain('>Finishing<')
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  await clock.advance(1000)
+  expect(band().rows[0]!.alt).toBe('Tell the user: Done, 100%')
+  await clock.advance(30_000)
+  expect(band().rows[0]!.alt).toBe('Tell the user: Done, 100%')
+})
+
+test('in Russian Finishing has its own word', { options: { language: 'ru' } }, async ($, on) => {
+  await session($, on)
+  await message($, 'go')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: finished } as never)
+  expect(await bar($)).toContain('Завершение')
+})
+
+test('in Hebrew Finishing has its own word', { options: { language: 'he' } }, async ($, on) => {
+  await session($, on)
+  await message($, 'go')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: finished } as never)
+  expect(await bar($)).toContain('לקראת סיום')
+})
+
 test("a subagent's own list stays off the bar, and the panel shows what it is doing", async ($, on) => {
   await session($, on)
   await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)

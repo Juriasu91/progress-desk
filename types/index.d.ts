@@ -22,6 +22,8 @@ export type Flow = {
   running: number
   phase: Phase
   isFinished: boolean
+  /** Every step is ticked, and the chat's turn still runs: the bar says Finishing until it ends. */
+  isFinishing?: boolean
   tasks: PlannedTask[]
 }
 
