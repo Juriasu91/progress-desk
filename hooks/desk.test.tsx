@@ -44,7 +44,7 @@ async function session($: Engine, on: On, env: Record<string, string> = {}, open
     return ((e.tool as string) === 'TaskCreate' ? { result: { task: { id: String(++id) } } } : { result: {} }) as never
   })
   on('agent.spawn', async () => ({ agentId: 'a1', model: 'claude-opus-5-5' }) as never)
-  on('prompt.submit', async (_, e) => ({ text: e.text }) as never)
+  on('prompt.submit', async (_, e) => ({ text: e.text, ...(e.context ? { context: e.context } : {}) }) as never)
   on('turn.start', async (_, e) => ({ turnId: e.turnId }) as never)
   on('ui.open', async (_, e) => {
     opened.push(e.id)
@@ -835,13 +835,14 @@ test('a list that is Done says Finishing again while the chat looks at a finishe
   expect(await bar($)).toContain('Finishing')
   await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
   expect(await bar($)).toContain('Done')
-  // A list with a step still open stays as it is at the end of a turn.
+  // A list with a step still open is never Finishing or Done at the end of a turn: it waits for the person.
   await message($, 'next')
   await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open } as never)
   await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
   const text = await bar($)
-  expect(text).toContain('Tasks 1/2')
+  expect(text).toContain('Waiting for you · 1/2')
   expect(text).not.toContain('Finishing')
+  expect(text).not.toContain('Done')
 })
 
 test('inside Le Fluff the band says Finishing while the chat works, then Done, which stays until ✕', async ($, on) => {
@@ -2074,4 +2075,149 @@ test("a watch's file is found beside the scratchpad before any shell command, a 
   expect(rowsOf(handed)).toContain('PR comments: Watching, 31:00')
   await clock.advance(1000)
   expect(rowsOf(handed)).toContain('PR comments: Time is up, 31:01')
+})
+
+test('a turn that ends with steps still open says Waiting for you, and a turn that carries the list on takes it off', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on)
+  await message($, 'build it')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(2) } as never)
+  await clock.advance(20_000)
+  expect(await bar($)).toContain('Tasks 2/4')
+  const moved = await percent($)
+  await $.turn.complete({ reason: 'answer', answer: 'Which one?' } as never)
+  let shown = await bar($)
+  expect(shown).toContain('Waiting for you · 2/4')
+  expect(shown).toContain('Test')
+  expect(shown).not.toContain('Tasks')
+  // It stays while the chat waits, from the first second on, and the bar stands still.
+  for (let i = 0; i < 4; i++) {
+    await clock.advance(1000)
+    expect(await bar($)).toContain('Waiting for you · 2/4')
+  }
+  await clock.advance(10 * 60_000)
+  expect(await bar($)).toContain('Waiting for you · 2/4')
+  expect(await percent($)).toBe(moved)
+  // A finished background job starts a turn on the same list: it works again.
+  await message($, '<task-notification>done</task-notification>', { kind: 'task-notification' })
+  shown = await bar($)
+  expect(shown).toContain('Tasks 2/4')
+  expect(shown).not.toContain('Waiting')
+})
+
+test('a list whose steps are all ticked is Done at the end of the turn, never Waiting for you', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on)
+  await message($, 'fix the tabs')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: finished } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  await clock.advance(5000)
+  const shown = await bar($)
+  expect(shown).toContain('Done')
+  expect(shown).not.toContain('Waiting')
+})
+
+test('a subagent that runs after the turn ended keeps the list working; once it ended and no turn came, the list waits', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on)
+  await message($, 'weigh the designs')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(2) } as never)
+  await $.agent.spawn({ description: 'Weigh it all', subagentType: 'Plan', prompt: 'go', tool_use_id: 't1' } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'The subagent weighs it.' } as never)
+  await clock.advance(60_000)
+  expect(await bar($)).toContain('Tasks 2/4')
+  // The subagent ends; its report usually starts the next turn a moment later, so the bar waits a few seconds.
+  await $.turn.complete({ agentId: 'a1', reason: 'answer', answer: 'report' } as never)
+  await clock.advance(1000)
+  expect(await bar($)).toContain('Tasks 2/4')
+  await clock.advance(4000)
+  expect(await bar($)).toContain('Waiting for you · 2/4')
+})
+
+test('a background command keeps the list working after the turn ended, and the list waits once it ended', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const files = taskFiles(on)
+  const clock = await session($, on)
+  bash.answer = e => (e.tool === 'Bash' && e.run_in_background === true ? backgroundAnswer('long-test') : null)
+  files.set('long-test', 'starting\n')
+  await message($, 'run the tests')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(1) } as never)
+  await $.tool.call({ tool: 'Bash', ...BG } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  await clock.advance(30_000)
+  expect(await bar($)).toContain('Tasks 1/4')
+  files.set('long-test', 'starting\nok\n[exited with code 0]\n')
+  await clock.advance(6000)
+  expect(await bar($)).toContain('Waiting for you · 1/4')
+})
+
+test("a subagent's report or a finished job that starts a turn while steps are open reminds the chat to tick them", async ($, on) => {
+  await session($, on)
+  await message($, 'weigh the designs')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(2) } as never)
+  const submit = async (origin: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    (((await $.prompt.submit({ text: 'x', origin, wait: false, ...extra } as never)) as { context?: string[] }).context ?? []).join(' ')
+
+  // A subagent's report, as the engine hands it: another session's hidden message that starts a turn.
+  const told = await submit({ kind: 'peer', handback: true }, { isMeta: true })
+  expect(told).toContain('2 of 4 steps done')
+  expect(told).toContain('at step 3, "Test"')
+  expect(told).toContain('marked completed')
+  expect(await submit({ kind: 'task-notification' })).toContain('2 of 4 steps done')
+  // Delivered into a running turn, which keeps its own list in mind: nothing.
+  expect(await submit({ kind: 'task-notification' }, { turnId: 'running' })).toBe('')
+  // A slash command: nothing.
+  expect(await submit({ kind: 'peer' }, { command: { name: 'desk', args: '' } })).toBe('')
+  // The person's own message starts a new task: nothing.
+  expect(await submit({ kind: 'composer' })).toBe('')
+})
+
+test('no reminder when the list is done, or when there is no list', async ($, on) => {
+  await session($, on)
+  const submit = async () =>
+    (((await $.prompt.submit({ text: 'x', origin: { kind: 'peer' }, wait: false, isMeta: true } as never)) as { context?: string[] }).context ?? []).join(' ')
+  expect(await submit()).toBe('')
+  await message($, 'fix the tabs')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: finished } as never)
+  expect(await submit()).toBe('')
+})
+
+test('in the desktop app no reminder names the list, which the desktop keeps', async ($, on) => {
+  await session($, on, { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
+  await $.tool.call({ tool: LIST, items } as never)
+  const reply = (await $.prompt.submit({ text: 'x', origin: { kind: 'peer' }, wait: false, isMeta: true } as never)) as { context?: string[] }
+  expect(reply.context ?? []).toEqual([])
+})
+
+test('inside Le Fluff the band and the phone say Waiting for you, and the crab rests', async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const handed = folder(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1' })
+  await message($, 'weigh the designs')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(2) } as never)
+  await clock.advance(1000)
+  expect((handed.progress() as unknown as { bar: { label: string } }).bar.label).toBe('Tasks 2/4')
+  await $.turn.complete({ reason: 'answer', answer: 'Which one?' } as never)
+  await clock.advance(1000)
+  expect((handed.progress() as unknown as { bar: { label: string } }).bar.label).toBe('Waiting for you · 2/4')
+  const row = handed().rows[0]!
+  expect(row.alt).toContain('Waiting for you · 2/4')
+})
+
+test('in Russian Waiting for you has its own words', { options: { language: 'ru' } }, async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  await session($, on)
+  await message($, 'build it')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(2) } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  expect(await bar($)).toContain('Ждёт вас · 2/4')
+})
+
+test('in Hebrew Waiting for you has its own words', { options: { language: 'he' } }, async ($, on) => {
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  await session($, on)
+  await message($, 'build it')
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: fourSteps(2) } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  expect(await bar($)).toContain('ממתין לך · 2/4')
 })

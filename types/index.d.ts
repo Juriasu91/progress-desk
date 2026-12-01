@@ -24,6 +24,8 @@ export type Flow = {
   isFinished: boolean
   /** Every step is ticked, and the chat's turn still runs: the bar says Finishing until it ends. */
   isFinishing?: boolean
+  /** Steps are still open, and nothing goes on: the chat's turn is over, so the bar says Waiting for you. */
+  isWaiting?: boolean
   /** The chat's working time (ms, in this process) when the step in front started; the bar moves on from there. */
   startedAt?: number
   /** How long each step done in this list took, in working time (ms). */

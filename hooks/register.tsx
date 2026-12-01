@@ -68,6 +68,7 @@ const STRINGS = {
     closed: 'Agents panel closed.',
     done: 'Done',
     finishing: 'Finishing',
+    waiting: 'Waiting for you',
     working: 'Working',
     carryingOn: 'Carrying on',
     plan: 'Plan',
@@ -119,6 +120,7 @@ const STRINGS = {
     closed: 'Панель агентов закрыта.',
     done: 'Готово',
     finishing: 'Завершение',
+    waiting: 'Ждёт вас',
     working: 'В работе',
     carryingOn: 'Продолжаю',
     plan: 'План',
@@ -170,6 +172,7 @@ const STRINGS = {
     closed: 'חלונית הסוכנים נסגרה.',
     done: 'הושלם',
     finishing: 'לקראת סיום',
+    waiting: 'ממתין לך',
     working: 'בעבודה',
     carryingOn: 'ממשיך',
     plan: 'תכנון',
@@ -268,6 +271,48 @@ const REPLAN =
 // Whether the main chat's turn runs now. A list with every step ticked says Finishing while it runs, and Done
 // once the turn is over, so Done never shows while the chat still works.
 let isTurnOn = false
+
+// A list with steps still open, while nothing goes on (no turn of the main chat, no subagent, no background
+// command or watch), says Waiting for you: the chat's answer is out, and the steps go on only with the person.
+// At the end of a turn it says so at once. When the last subagent or command ends after the turn, only after a few
+// quiet seconds, because a subagent's report starts the next turn a moment after the subagent ended. It keeps
+// saying so while it stays quiet.
+const WAIT_AFTER_MS = 3_000
+// When the last thing that went on ended; 0 while something goes on, and when nothing went on since this start.
+let quietSince = 0
+let isLoud = false
+
+const isOpenList = (f: Flow | null): f is Flow => !!f && !f.isRow && !f.isFinished && !f.isFinishing && f.done < f.total
+
+async function noteWaiting($: EngineInterface, at: number, isQuiet: boolean, isTurnEnd: boolean): Promise<void> {
+  if (!isQuiet) {
+    isLoud = true
+    quietSince = 0
+  } else if (isLoud || isTurnEnd) {
+    isLoud = false
+    quietSince = at
+  }
+  const f = await read($, flow)
+  if (!isOpenList(f)) return
+  const waits = isQuiet && (!!f.isWaiting || isTurnEnd || (quietSince > 0 && at - quietSince >= WAIT_AFTER_MS))
+  if (!!f.isWaiting === waits) return
+  await update($, flow, prev => (isOpenList(prev) ? { ...prev, isWaiting: waits } : prev))
+}
+
+// Whether the bar's chat looks busy: its crab works and its pixels twinkle fast.
+const isBusyFlow = (f: Flow): boolean => !f.isFinished && !f.isWaiting && (f.running > 0 || !!f.isFinishing)
+
+// What a turn that carries a list on is told, when the list still has open steps: a subagent's report or a finished
+// background job often ends the step in front, and the bar stays behind when the chat answers without ticking it.
+const carryOnNote = (f: Flow, steps: PlanStep[]): string => {
+  const shown = steps.findIndex(step => step.status === 'in_progress')
+  const at = (shown >= 0 ? shown : steps.findIndex(step => step.status === 'pending')) + 1
+  return (
+    `Progress bar: your to-do list is still open, ${f.done} of ${f.total} steps done` +
+    (at > 0 ? `, at step ${at}, "${f.title}"` : '') +
+    '. Before your answer, send the list again with every step this turn finishes marked completed.'
+  )
+}
 
 // The chat's working time in this process: it runs while a turn of the main chat, a background command or a
 // subagent runs. Counted at each turn's start and end and once a second (see workClock).
@@ -399,19 +444,22 @@ const moving = (f: Flow, worked: number): Flow => {
 }
 
 // Counts the working time up to now, and notes whether the chat works from now on.
-async function workClock($: EngineInterface): Promise<void> {
+async function workClock($: EngineInterface, isTurnEnd = false): Promise<void> {
   const at = await $.clock.now()
   const wasWorking = isWorkingNow
   if (isWorkingNow && workTickAt) workedMs += Math.max(0, at - workTickAt)
   workTickAt = at
   // Only the main chat's own shell commands count, as before Monitor watches and a subagent's commands had cards: a watch
   // may wait for half an hour, and a subagent counts as long as it runs.
-  const isBusy =
-    (await read($, agents)).some(a => a.status === 'running') ||
-    (await read($, commands)).some(c => c.status === 'running' && !c.kind && !c.agentId)
+  const list = await read($, agents)
+  const cmds = await read($, commands)
+  const isBusy = list.some(a => a.status === 'running') || cmds.some(c => c.status === 'running' && !c.kind && !c.agentId)
   isWorkingNow = isTurnOn || isBusy
   // Kept in the session's state, so a reload of the mod goes on where it was; written only while something counts.
   if (wasWorking || isWorkingNow) await update($, work, () => ({ isTurnOn, workedMs, tickAt: workTickAt, isWorking: isWorkingNow }))
+  // A watch keeps the chat from waiting for the person too, though its time does not count.
+  const isQuiet = !isTurnOn && !list.some(a => a.status === 'running') && !cmds.some(c => c.status === 'running')
+  await noteWaiting($, at, isQuiet, isTurnEnd)
 }
 
 let holdTimer: { cancel: () => void } | null = null
@@ -525,6 +573,7 @@ const label = (f: Flow): string => {
   const s = tr()
   if (f.isFinished) return s.done
   if (f.isFinishing) return s.finishing
+  if (f.isWaiting) return `${s.waiting} · ${f.done}/${f.total}`
   if (f.isRow) return s.working
   if (f.phase === 'plan') return s.plan
   if (f.phase === 'design') return s.design
@@ -587,6 +636,8 @@ const rowSvg = (f: Flow, W: number, isWorking: boolean): string => {
   const BAR_X = Math.round(16 + textWidth(title, 13) + 12)
   const BAR_W = Math.max(60, W - BAR_X - 46 - CRAB_W)
   const color = f.isFinished ? DONE : ACCENT
+  // A finished bar, and one that waits for the person, settle to a slow glow.
+  const isCalm = f.isFinished || !!f.isWaiting
   const y0 = (H - BAR_H) / 2
   const fillW = Math.round(BAR_W * ratio(f))
   const runW = Math.round(BAR_W * (f.isFinished ? 1 : partOf(f, f.done + f.running)))
@@ -634,9 +685,9 @@ const rowSvg = (f: Flow, W: number, isWorking: boolean): string => {
 .t{fill:#1f1f1f}.m{fill:#8a8a8a}.k{fill:#e4e4e2}.tk{fill:#b4b4b0}
 @media (prefers-color-scheme: dark){.t{fill:#ececec}.m{fill:#9a9a9a}.k{fill:#2c2c2c}.tk{fill:#5a5a5a}}
 /* Pixels twinkle in four out-of-phase groups; a finished bar settles to a slow glow. */
-.t0,.t1,.t2,.t3{animation:tw ${f.isFinished ? 3.2 : 2.2}s ease-in-out infinite}
-.t1{animation-duration:${f.isFinished ? 3.8 : 2.8}s;animation-delay:-.7s}.t2{animation-duration:${f.isFinished ? 4.4 : 1.9}s;animation-delay:-1.3s}.t3{animation-duration:${f.isFinished ? 3.5 : 3.3}s;animation-delay:-.4s}
-@keyframes tw{0%,100%{opacity:1}50%{opacity:${f.isFinished ? 0.8 : 0.3}}}
+.t0,.t1,.t2,.t3{animation:tw ${isCalm ? 3.2 : 2.2}s ease-in-out infinite}
+.t1{animation-duration:${isCalm ? 3.8 : 2.8}s;animation-delay:-.7s}.t2{animation-duration:${isCalm ? 4.4 : 1.9}s;animation-delay:-1.3s}.t3{animation-duration:${isCalm ? 3.5 : 3.3}s;animation-delay:-.4s}
+@keyframes tw{0%,100%{opacity:1}50%{opacity:${isCalm ? 0.8 : 0.3}}}
 @media (prefers-reduced-motion: reduce){.t0,.t1,.t2,.t3{animation:none}}
 </style>
 <defs><clipPath id="c"><rect x="0" y="0" width="${BAR_W}" height="${BAR_H}" rx="${BAR_H / 2}"/></clipPath></defs>
@@ -1666,7 +1717,7 @@ async function handOver($: EngineInterface): Promise<void> {
   if (f !== null) {
     const list = await read($, agents)
     const crew = list.length + plannedOf(f, list).length
-    const isWorking = list.some(a => a.status === 'running') || (!f.isFinished && (f.running > 0 || !!f.isFinishing))
+    const isWorking = list.some(a => a.status === 'running') || isBusyFlow(f)
     const W = await rowWidth($)
     rows.push({
       svg: alwaysDark(rowSvg(f, W, isWorking)),
@@ -2157,6 +2208,12 @@ export const register: Register = (on, options) => {
     isNewTask = PERSON.has(e.origin?.kind) && !e.isMeta && e.command?.name !== 'compact'
     // A task notification may say that a Monitor watch ended.
     if (e.origin?.kind === 'task-notification') await noteNotices($, String(e.text ?? ''))
+    // A subagent's report, a finished background job or another session's message that starts a turn of its own,
+    // while the list has open steps: the chat is reminded to tick what this turn finishes. Not in the desktop app,
+    // which keeps its own list.
+    const f = await read($, flow)
+    const isCarryOn = !PERSON.has(e.origin?.kind) && e.turnId === undefined && !e.command && !inDesktop && !hasDesktopList
+    if (isCarryOn && isOpenList(f)) return next({ ...e, context: [...(e.context ?? []), carryOnNote(f, await read($, plan))] })
     return next(e)
   })
 
@@ -2308,7 +2365,7 @@ export const register: Register = (on, options) => {
       await update($, now, () => at)
     } else {
       isTurnOn = false
-      await workClock($)
+      await workClock($, true)
       // The main chat's answer is done: a list with every step ticked is Done now, and so is a turn that sent no list.
       const f = await read($, flow)
       if (f?.isFinishing) await applySteps($, await read($, plan))
@@ -2559,7 +2616,7 @@ export const register: Register = (on, options) => {
     const { Box, Text, Button } = ui
     const list = await read($, agents)
     const crew = list.length + plannedOf(f, list).length
-    const isWorking = list.some(a => a.status === 'running') || (!f.isFinished && (f.running > 0 || !!f.isFinishing))
+    const isWorking = list.some(a => a.status === 'running') || isBusyFlow(f)
     const crewButton = (
       <Button key="desk-agents" label={`×${crew}`} plain onPress={() => void togglePane($)} />
     )
