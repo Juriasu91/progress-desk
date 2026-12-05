@@ -2,7 +2,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentRun, BgCommand, Flow, Panel, Phase, PlannedTask, PlanStatus, PlanStep } from '../types'
+import type { AgentRun, BgCommand, Flow, GoalView, Panel, Phase, PlannedTask, PlanStatus, PlanStep } from '../types'
 
 const flow = atom({ plugin: 'progress-desk', key: 'flow' } as const, null)
 const agents = atom({ plugin: 'progress-desk', key: 'agents' } as const, [])
@@ -71,6 +71,12 @@ const STRINGS = {
     waiting: 'Waiting for you',
     working: 'Working',
     carryingOn: 'Carrying on',
+    goal: 'Goal',
+    goalTry: 'Try',
+    goalChecking: 'Checking goal',
+    goalPaused: 'Goal paused',
+    goalMet: 'Goal met',
+    goalNotMet: 'Goal not met',
     plan: 'Plan',
     design: 'Design',
     tasks: 'Tasks',
@@ -122,6 +128,12 @@ const STRINGS = {
     finishing: 'Завершение',
     waiting: 'Ждёт вас',
     working: 'В работе',
+    goal: 'Цель',
+    goalTry: 'Попытка',
+    goalChecking: 'Проверка цели',
+    goalPaused: 'Цель на паузе',
+    goalMet: 'Цель достигнута',
+    goalNotMet: 'Цель не достигнута',
     carryingOn: 'Продолжаю',
     plan: 'План',
     design: 'Дизайн',
@@ -174,6 +186,12 @@ const STRINGS = {
     finishing: 'לקראת סיום',
     waiting: 'ממתין לך',
     working: 'בעבודה',
+    goal: 'מטרה',
+    goalTry: 'ניסיון',
+    goalChecking: 'בודק את המטרה',
+    goalPaused: 'המטרה מושהית',
+    goalMet: 'המטרה הושגה',
+    goalNotMet: 'המטרה לא הושגה',
     carryingOn: 'ממשיך',
     plan: 'תכנון',
     design: 'עיצוב',
@@ -271,6 +289,55 @@ const REPLAN =
 // Whether the main chat's turn runs now. A list with every step ticked says Finishing while it runs, and Done
 // once the turn is over, so Done never shows while the chat still works.
 let isTurnOn = false
+
+// /goal. Claude Code starts the turn of a goal with its own words around it ("<local-command-stdout>Goal set: …", or
+// "A session-scoped Stop hook is now active with condition: …"), so the bar's title is the goal itself: "Goal: …".
+// While the goal runs, Claude Code checks it each time Claude tries to stop and sends Claude back to work when it is
+// not met, all inside one turn. goal-loop, when it is loaded, counts those tries; the bar then says "Try 2/5", fills by
+// the tries a goal allows when Claude sent no list, says "Checking goal" while the evaluator looks, and at the end
+// "Goal met" or "Goal not met" in place of Done.
+const GOAL_SET = /^(?:<local-command-stdout>)?Goal set: ([\s\S]*?)(?:<\/local-command-stdout>[\s\S]*)?$/
+const GOAL_HOOK = /A session-scoped Stop hook is now active with condition: "([\s\S]*?)"\. Briefly/
+
+/** The bar's title for a turn that /goal started; null for any other turn. */
+const goalTitleOf = (text: string): string | null => {
+  const condition = oneLine(GOAL_SET.exec(text.trim())?.[1] ?? GOAL_HOOK.exec(text)?.[1] ?? '')
+  return condition ? `${tr().goal}: ${condition}` : null
+}
+
+/** A turn's text as a title, without the marks Claude Code puts around a command's output. */
+const plainTitle = (text: string): string => oneLine(text.replace(/<\/?local-command-(?:stdout|stderr)>/g, ' '))
+
+const GOAL = { plugin: 'goal-loop', key: 'run' } as const
+/** goal-loop's goal as last read; null without goal-loop, or with no goal. Read before each drawing. */
+let goalNow: GoalView | null = null
+/** The try the bar's row last started its clock for. */
+let goalTries = 0
+
+const isGoalOn = (g: GoalView | null): g is GoalView =>
+  !!g && !g.isHidden && (g.stage === 'working' || g.stage === 'checking' || g.stage === 'paused')
+
+async function readGoal($: EngineInterface): Promise<GoalView | null> {
+  try {
+    const g = (await $.state.get(GOAL)).value as GoalView | null | undefined
+    goalNow = g && typeof g === 'object' && typeof g.tries === 'number' && typeof g.stage === 'string' && !g.isHidden ? g : null
+  } catch {
+    // goal-loop is not loaded.
+    goalNow = null
+  }
+  return goalNow
+}
+
+// Each new try starts the clock of the bar's row again, so the try in front fills its own part of the bar.
+async function followGoal($: EngineInterface): Promise<void> {
+  const g = await readGoal($)
+  const tries = isGoalOn(g) ? g.tries : 0
+  if (tries === goalTries) return
+  goalTries = tries
+  if (tries < 2) return
+  const at = await $.clock.now()
+  await update($, flow, prev => (prev?.isRow && !prev.isFinished ? { ...prev, startedAt: workedAt(at) } : prev))
+}
 
 // A list with steps still open, while nothing goes on (no turn of the main chat, no subagent, no background
 // command or watch), says Waiting for you: the chat's answer is out, and the steps go on only with the person.
@@ -569,7 +636,22 @@ const activity = (tool: string, args: Args): string => {
   }
 }
 
+const triesOf = (g: GoalView): string => (g.limit ? `${g.tries}/${g.limit}` : String(g.tries))
+
 const label = (f: Flow): string => {
+  const s = tr()
+  const g = goalNow
+  if (f.isFinished) return g?.stage === 'met' ? s.goalMet : g?.stage === 'failed' ? s.goalNotMet : s.done
+  if (isGoalOn(g)) {
+    if (g.stage === 'checking') return `${s.goalChecking} · ${triesOf(g)}`
+    if (g.stage === 'paused') return `${s.goalPaused} · ${triesOf(g)}`
+    if (f.isRow) return `${s.goalTry} ${triesOf(g)}`
+    return `${s.goalTry} ${triesOf(g)} · ${plainLabel(f)}`
+  }
+  return plainLabel(f)
+}
+
+const plainLabel = (f: Flow): string => {
   const s = tr()
   if (f.isFinished) return s.done
   if (f.isFinishing) return s.finishing
@@ -584,7 +666,15 @@ const label = (f: Flow): string => {
 // The part of the bar up to step `n` of the list, fractions too.
 const partOf = (f: Flow, n: number): number => (f.total ? Math.min(f.total, n) / f.total : 0)
 
-const ratio = (f: Flow): number => (f.isFinished || f.isFinishing ? 1 : partOf(f, f.done + (f.fill ?? 0)))
+const ratio = (f: Flow): number => {
+  if (f.isFinished || f.isFinishing) return 1
+  const g = goalNow
+  if (f.isRow && isGoalOn(g) && g.limit) return Math.min(0.99, (Math.min(g.tries, g.limit) - 1 + (f.fill ?? 0)) / g.limit)
+  return partOf(f, f.done + (f.fill ?? 0))
+}
+
+// How many parts the bar has: the steps of the list, or the tries a goal allows while Claude sent no list.
+const partsOf = (f: Flow): number => (f.isRow && isGoalOn(goalNow) && goalNow.limit ? goalNow.limit : f.total)
 
 // Deterministic noise so the dither does not shimmer between redraws.
 const noise = (x: number, y: number): number => {
@@ -635,7 +725,7 @@ const rowSvg = (f: Flow, W: number, isWorking: boolean): string => {
   const title = fitText(f.title, 13, Math.max(60, W * 0.4))
   const BAR_X = Math.round(16 + textWidth(title, 13) + 12)
   const BAR_W = Math.max(60, W - BAR_X - 46 - CRAB_W)
-  const color = f.isFinished ? DONE : ACCENT
+  const color = f.isFinished ? (goalNow?.stage === 'failed' ? RED : DONE) : ACCENT
   // A finished bar, and one that waits for the person, settle to a slow glow.
   const isCalm = f.isFinished || !!f.isWaiting
   const y0 = (H - BAR_H) / 2
@@ -666,8 +756,9 @@ const rowSvg = (f: Flow, W: number, isWorking: boolean): string => {
   }
 
   const ticks: string[] = []
-  for (let i = 1; i < f.total; i++) {
-    const x = Math.round((BAR_W * i) / f.total)
+  const parts = partsOf(f)
+  for (let i = 1; i < parts; i++) {
+    const x = Math.round((BAR_W * i) / parts)
     if (x > fillW + 4) ticks.push(`<rect x="${bx(x, 1.5)}" y="${BAR_H / 2 - 4}" width="1.5" height="8" rx="0.75"/>`)
   }
 
@@ -1591,6 +1682,7 @@ let progressHanded = ''
 
 async function writeProgress($: EngineInterface): Promise<void> {
   if (!leFluff) return
+  await readGoal($)
   const f = await read($, flow)
   const list = await read($, plan)
   const shown = list.findIndex(step => step.status === 'in_progress')
@@ -1711,6 +1803,7 @@ async function rowWidth($: EngineInterface): Promise<number> {
 
 async function handOver($: EngineInterface): Promise<void> {
   if (!leFluff) return
+  await readGoal($)
   const stored = await read($, flow)
   const f = stored && moving(stored, workedAt(await $.clock.now()))
   const rows: { svg: string; width: number; height: number; alt: string; tail: string; buttons: LeFluffButton[] }[] = []
@@ -2085,6 +2178,7 @@ export const register: Register = (on, options) => {
         try {
           await watchCommands($)
           await workClock($)
+          await followGoal($)
           const list = await read($, agents)
           const cmds = await read($, commands)
           const f = await read($, flow)
@@ -2235,11 +2329,13 @@ export const register: Register = (on, options) => {
     turnCalls = 0
     isListSeen = false
     isNudged = false
-    // A turn that starts with a person's message; a continuation starts with none.
-    if (isNewTask && e.text !== '') {
+    // A turn that starts with a person's message; a continuation starts with none. A goal that /goal or Claude's
+    // proposal set is a new task too, with the goal as its title.
+    const goalTitle = goalTitleOf(e.text)
+    if ((isNewTask && e.text !== '') || goalTitle) {
       isNewTask = false
       // The list of the task before goes; the bar shows this message at once, until the chat's list comes.
-      await showRow($, oneLine(e.text))
+      await showRow($, goalTitle ?? plainTitle(e.text))
     } else {
       const f = await read($, flow)
       // A list that was Done and is kept for this turn, as for a finished background job: the chat works on it again.
@@ -2605,6 +2701,7 @@ export const register: Register = (on, options) => {
     }
     const stored = await read($, flow)
     if (stored === null || e.props.hasSurvey) return next(e)
+    await readGoal($)
     // `now` is read, so the row is drawn again each second while the clock moves the bar.
     const f = moving(stored, workedAt(Math.max(await read($, now), workTickAt)))
     // Draw this row with the other mods' bands beneath it. Claude Code's own placeholder ({ type: 'engine' }) is

@@ -2221,3 +2221,93 @@ test('in Hebrew Waiting for you has its own words', { options: { language: 'he' 
   await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
   expect(await bar($)).toContain('ממתין לך · 2/4')
 })
+
+// /goal, as a real run showed it (Claude Code 2.1.330): the person types /goal, and the turn starts with Claude Code's
+// own words around the goal. Every check of the goal happens inside that one turn; goal-loop counts the tries.
+const GOAL_TEXT = 'Each answer is one number, one more than before. Met once an answer is 3. Stop after 5 tries.'
+
+async function goal($: Engine, condition = GOAL_TEXT) {
+  await $.prompt.submit({ text: `/goal ${condition}`, origin: { kind: 'composer' }, wait: false, command: { name: 'goal', args: condition } } as never)
+  await $.turn.start({ text: `<local-command-stdout>Goal set: ${condition}</local-command-stdout>`, turnId: `t${++turns}` } as never)
+}
+
+/** goal-loop's goal as the test sets it; null: goal-loop is not loaded. */
+function goalLoop(on: On) {
+  const held: { run: Record<string, unknown> | null } = { run: null }
+  on('state.get', { plugin: 'goal-loop' } as never, (() => ({ value: { value: held.run, version: 1 } })) as never)
+  return held
+}
+
+test('/goal shows the goal itself as the title of the bar, without Claude Code\'s marks', async ($, on) => {
+  await session($, on)
+  await goal($)
+  const shown = await bar($)
+  expect(shown).toContain('Goal: Each answer is one number')
+  expect(shown).not.toContain('local-command')
+  expect(shown).not.toContain('Goal set')
+  expect(shown).toContain('Working')
+})
+
+test('a goal Claude proposed and the person approved starts the bar with the goal too', async ($, on) => {
+  await session($, on)
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open } as never)
+  await $.prompt.submit({ text: 'Goal set: the docs are up to date', origin: { kind: 'auto-continuation' }, wait: false } as never)
+  await $.turn.start({ text: 'Goal set: the docs are up to date', turnId: `t${++turns}` } as never)
+  const shown = await bar($)
+  expect(shown).toContain('Goal: the docs are up to date')
+  expect(shown).not.toContain('Tell the user')
+})
+
+test('with goal-loop the bar says which try it is, fills by the tries, and says when the evaluator checks', async ($, on) => {
+  const held = goalLoop(on)
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  await session($, on)
+  await goal($)
+  held.run = { condition: GOAL_TEXT, tries: 1, limit: 5, stage: 'working' }
+  expect(await bar($)).toContain('Try 1/5')
+
+  held.run = { condition: GOAL_TEXT, tries: 3, limit: 5, stage: 'working' }
+  let shown = await bar($)
+  expect(shown).toContain('Try 3/5')
+  // Two tries of five are behind: the bar is at least 40% full.
+  expect(Number(/(\d+)%/.exec(shown)![1])).toBeGreaterThanOrEqual(40)
+
+  held.run = { condition: GOAL_TEXT, tries: 3, limit: 5, stage: 'checking' }
+  expect(await bar($)).toContain('Checking goal · 3/5')
+
+  // With a list, the list fills the bar, and the try stands before it.
+  held.run = { condition: GOAL_TEXT, tries: 4, limit: 5, stage: 'working' }
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open } as never)
+  expect(await bar($)).toContain('Try 4/5 · Tasks 1/2')
+
+  // The end: the turn ends once the goal is met.
+  held.run = { condition: GOAL_TEXT, tries: 4, limit: 5, stage: 'met' }
+  await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: finished } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  shown = await bar($)
+  expect(shown).toContain('Goal met')
+  expect(shown).toContain('100%')
+})
+
+test('a goal that was not met ends the bar with Goal not met', async ($, on) => {
+  const held = goalLoop(on)
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  await session($, on)
+  await goal($, 'make it fast, stop after 2 tries')
+  held.run = { condition: 'make it fast, stop after 2 tries', tries: 2, limit: 2, stage: 'failed' }
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  expect(await bar($)).toContain('Goal not met')
+})
+
+test('without goal-loop, a goal with no limit, and an ended goal the person moved on from, the bar is as before', async ($, on) => {
+  const held = goalLoop(on)
+  await session($, on)
+  await goal($, 'the docs are up to date')
+  held.run = { condition: 'the docs are up to date', tries: 2, limit: null, stage: 'working' }
+  expect(await bar($)).toContain('Try 2')
+  held.run = { condition: 'the docs are up to date', tries: 2, limit: null, stage: 'met', isHidden: true }
+  await message($, 'thanks, now the menu')
+  const shown = await bar($)
+  expect(shown).toContain('Working')
+  expect(shown).not.toContain('Try')
+})

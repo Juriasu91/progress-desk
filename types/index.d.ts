@@ -104,8 +104,23 @@ export type Panel = {
   autoOpenedFor: string
 }
 
+/**
+ * What progress-desk reads of goal-loop's goal, when that mod is loaded: the bar then says which try of /goal it is,
+ * and whether the evaluator checks it now. Only these fields are read; goal-loop's own contract has the rest.
+ */
+export type GoalView = {
+  condition: string
+  tries: number
+  limit: number | null
+  stage: 'working' | 'checking' | 'paused' | 'met' | 'failed' | 'cleared'
+  isHidden?: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
+    'goal-loop': {
+      run: GoalView | null
+    }
     'progress-desk': {
       flow: Flow | null
       agents: AgentRun[]
