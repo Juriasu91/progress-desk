@@ -9,14 +9,28 @@
       "title": "Panel language",
       "description": "auto follows Claude Code's language setting, then the system locale; en, ru or he",
       "default": "auto",
-      "options": ["auto", "en", "ru", "he"]
+      "options": [
+        "auto",
+        "en",
+        "ru",
+        "he"
+      ]
     },
     "autoOpen": {
       "type": "string",
       "title": "Open the agents panel",
       "description": "any: once per chat when a subagent starts; never: only with /desk",
       "default": "any",
-      "options": ["any", "never"]
+      "options": [
+        "any",
+        "never"
+      ]
+    },
+    "closeAfter": {
+      "type": "number",
+      "title": "Close the agents panel after (seconds)",
+      "description": "Once nothing runs in it any more (no subagent, background command or watch, or working helper chat), the panel closes after this many seconds; 0 keeps it open",
+      "default": 15
     }
   },
   "license": "MIT"

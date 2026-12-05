@@ -2311,3 +2311,104 @@ test('without goal-loop, a goal with no limit, and an ended goal the person move
   expect(shown).toContain('Working')
   expect(shown).not.toContain('Try')
 })
+
+// The Agents panel closes by itself once nothing in it runs any more, and opens again with the next one.
+test('inside Le Fluff the panel closes by itself 15 seconds after the last subagent ended, and opens again with the next', async ($, on) => {
+  const handed = folder(on)
+  on('turn.complete', async () => ({ text: 'Fixed.' }) as never)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  await clock.advance(3000)
+  expect(handed().panel).toBeDefined()
+
+  // The subagent ends; a little later the panel is still there, with the finished card.
+  await $.turn.complete({ agentId: 'a1', reason: 'answer', answer: 'Fixed.' } as never)
+  await clock.advance(10_000)
+  expect(handed().panel).toBeDefined()
+  // Quiet for 15 seconds: it closes.
+  await clock.advance(7000)
+  expect(handed().panel).toBeUndefined()
+
+  // The next subagent opens it again by itself.
+  await $.agent.spawn({ description: 'Test it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't2' } as never)
+  expect(handed().panel).toBeDefined()
+})
+
+test('a subagent that starts within the wait keeps the panel open', async ($, on) => {
+  const handed = folder(on)
+  on('turn.complete', async () => ({ text: 'Fixed.' }) as never)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  await clock.advance(2000)
+  await $.turn.complete({ agentId: 'a1', reason: 'answer', answer: 'Fixed.' } as never)
+  await clock.advance(10_000)
+  await $.agent.spawn({ description: 'Test it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't2' } as never)
+  // The new one runs: the wait starts again only when it ends.
+  await clock.advance(30_000)
+  expect(handed().panel).toBeDefined()
+})
+
+test('a panel the person opened to look at what finished stays open', async ($, on) => {
+  const handed = folder(on)
+  on('turn.complete', async () => ({ text: 'Fixed.' }) as never)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  await clock.advance(1000)
+  await $.turn.complete({ agentId: 'a1', reason: 'answer', answer: 'Fixed.' } as never)
+  await clock.advance(20_000)
+  expect(handed().panel).toBeUndefined()
+  // Opened again by hand while nothing runs: it stays.
+  await desk($)
+  await clock.advance(60_000)
+  expect(handed().panel).toBeDefined()
+})
+
+test('a helper chat that works or waits for the person keeps the panel open; once it stops, the panel closes', async ($, on) => {
+  const handed = folder(on)
+  const files = leFluffFiles(on)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  files.set([helper()])
+  await clock.advance(2000)
+  expect(handed().panel).toBeDefined()
+  files.set([{ ...helper(), state: 'waiting' }])
+  await clock.advance(30_000)
+  expect(handed().panel).toBeDefined()
+  files.set([{ ...helper(), state: 'stopped' }])
+  await clock.advance(20_000)
+  expect(handed().panel).toBeUndefined()
+})
+
+test('with closeAfter 0 the panel stays open', { options: { closeAfter: 0 } }, async ($, on) => {
+  const handed = folder(on)
+  on('turn.complete', async () => ({ text: 'Fixed.' }) as never)
+  const clock = await session($, on, { LEFLUFF_BAND: 'C:\\bands\\chat-1', LEFLUFF_BAND_BUTTONS: '1' })
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  await clock.advance(1000)
+  await $.turn.complete({ agentId: 'a1', reason: 'answer', answer: 'Fixed.' } as never)
+  await clock.advance(60_000)
+  expect(handed().panel).toBeDefined()
+})
+
+test('outside Le Fluff the pane closes the same way', async ($, on) => {
+  const panes: string[] = []
+  on('ui.panes', async () => ({ value: panes.map(id => ({ id })) }) as never)
+  on('ui.close', async (_, e) => {
+    const at = panes.indexOf((e as { id: string }).id)
+    if (at >= 0) panes.splice(at, 1)
+
+    return { value: undefined } as never
+  })
+  on('turn.complete', async () => ({ text: 'Fixed.' }) as never)
+  const opened: string[] = []
+  const clock = await session($, on, {}, opened)
+  await $.agent.spawn({ description: 'Fix it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't1' } as never)
+  expect(opened).toEqual(['desk-agents'])
+  panes.push('desk-agents')
+  await clock.advance(2000)
+  await $.turn.complete({ agentId: 'a1', reason: 'answer', answer: 'Fixed.' } as never)
+  await clock.advance(20_000)
+  expect(panes).toEqual([])
+  // The next subagent opens it again.
+  await $.agent.spawn({ description: 'Test it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't2' } as never)
+  expect(opened).toEqual(['desk-agents', 'desk-agents'])
+})

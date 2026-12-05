@@ -1429,6 +1429,58 @@ async function togglePane($: EngineInterface): Promise<boolean> {
   return true
 }
 
+// The Agents panel closes by itself once nothing in it runs any more: no subagent, no background command or watch,
+// and no helper chat that works or waits for the person. Only a panel that showed something running closes so; one the
+// person opened to look at what finished stays. It waits a little first (the setting closeAfter, 15 seconds), as a
+// subagent's report often starts the next one a moment later. Closed so, it opens again by itself with the next
+// subagent, command or helper chat. Kept in module scope: a reload only starts the wait again.
+let panelWasBusy = false
+let panelQuietSince = 0
+
+const isPanelOpen = async ($: EngineInterface): Promise<boolean> => {
+  if (leFluff) return (await read($, shownInLeFluff)) > 0
+  try {
+    return (await $.ui.panes()).some(p => p.id === PANE)
+  } catch {
+    return false
+  }
+}
+
+async function closeWhenQuiet($: EngineInterface, afterMs: number): Promise<void> {
+  if (afterMs <= 0) return
+  const list = await read($, agents)
+  const cmds = await read($, commands)
+  const isBusy =
+    list.some(a => a.status === 'running') ||
+    cmds.some(c => c.status === 'running') ||
+    helpers.some(h => h.state === 'working' || h.state === 'waiting')
+  if (isBusy) {
+    if (!panelWasBusy) panelWasBusy = await isPanelOpen($)
+    panelQuietSince = 0
+    return
+  }
+  if (!panelWasBusy) return
+  // Closed by the person meanwhile: nothing to close, and a panel they open again stays.
+  if (!(await isPanelOpen($))) {
+    panelWasBusy = false
+    panelQuietSince = 0
+    return
+  }
+  const at = await $.clock.now()
+  if (!panelQuietSince) panelQuietSince = at
+  if (at - panelQuietSince < afterMs) return
+  panelWasBusy = false
+  panelQuietSince = 0
+  // The next subagent, command or helper chat opens it again.
+  await update($, panel, prev => ({ ...prev, autoOpenedFor: '' }))
+  if (leFluff) await showInLeFluff($, false)
+  else await $.ui.close({ id: PANE })
+}
+
+/** The setting closeAfter, in ms: 15 seconds unless set; 0 keeps the panel open. */
+const closeAfterOf = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(3600, value)) * 1000 : 15_000
+
 async function autoOpen($: EngineInterface, key: string): Promise<void> {
   const p = await read($, panel)
   if (p.autoOpenedFor === key) return
@@ -2179,6 +2231,7 @@ export const register: Register = (on, options) => {
           await watchCommands($)
           await workClock($)
           await followGoal($)
+          await closeWhenQuiet($, closeAfterOf(options.closeAfter))
           const list = await read($, agents)
           const cmds = await read($, commands)
           const f = await read($, flow)
