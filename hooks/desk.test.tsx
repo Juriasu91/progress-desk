@@ -2412,3 +2412,40 @@ test('outside Le Fluff the pane closes the same way', async ($, on) => {
   await $.agent.spawn({ description: 'Test it', subagentType: 'general-purpose', prompt: 'go', tool_use_id: 't2' } as never)
   expect(opened).toEqual(['desk-agents', 'desk-agents'])
 })
+
+// A goal whose turn ends while background work runs: Claude Code holds the check back (2026-12-09, Claude Code 2.1.330).
+test('a turn that ends while the goal check waits for background work is not Done: the bar says Check waits', async ($, on) => {
+  const held = goalLoop(on)
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  const clock = await session($, on)
+  await goal($, 'build it, stop after 7 tries')
+  held.run = { condition: 'build it, stop after 7 tries', tries: 1, limit: 7, stage: 'held' }
+  await $.turn.complete({ reason: 'answer', answer: 'started' } as never)
+  let shown = await bar($)
+  expect(shown).toContain('Check waits · 1/7')
+  expect(shown).not.toContain('Done')
+  // It stays: no Done comes later either.
+  await clock.advance(30_000)
+  expect(await bar($)).toContain('Check waits · 1/7')
+
+  // The background work ends and wakes the chat: the goal stays the title, and Claude works again.
+  held.run = { condition: 'build it, stop after 7 tries', tries: 1, limit: 7, stage: 'working' }
+  await message($, '<task-notification>done</task-notification>', { kind: 'task-notification' })
+  shown = await bar($)
+  expect(shown).toContain('Goal: build it, stop after 7 tries')
+  expect(shown).toContain('Try 1/7')
+})
+
+test('a turn that carries a finished goal row on names the goal, not Carrying on', async ($, on) => {
+  const held = goalLoop(on)
+  on('turn.complete', async () => ({ text: 'ok' }) as never)
+  await session($, on)
+  await goal($, 'the docs are up to date')
+  held.run = { condition: 'the docs are up to date', tries: 1, limit: null, stage: 'checking' }
+  await $.turn.complete({ reason: 'answer', answer: 'ok' } as never)
+  held.run = { condition: 'the docs are up to date', tries: 2, limit: null, stage: 'working' }
+  await message($, '<task-notification>done</task-notification>', { kind: 'task-notification' })
+  const shown = await bar($)
+  expect(shown).toContain('Goal: the docs are up to date')
+  expect(shown).not.toContain('Carrying on')
+})

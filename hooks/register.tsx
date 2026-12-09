@@ -75,6 +75,7 @@ const STRINGS = {
     goalTry: 'Try',
     goalChecking: 'Checking goal',
     goalPaused: 'Goal paused',
+    goalHeld: 'Check waits',
     goalMet: 'Goal met',
     goalNotMet: 'Goal not met',
     plan: 'Plan',
@@ -132,6 +133,7 @@ const STRINGS = {
     goalTry: 'Попытка',
     goalChecking: 'Проверка цели',
     goalPaused: 'Цель на паузе',
+    goalHeld: 'Проверка ждёт',
     goalMet: 'Цель достигнута',
     goalNotMet: 'Цель не достигнута',
     carryingOn: 'Продолжаю',
@@ -190,6 +192,7 @@ const STRINGS = {
     goalTry: 'ניסיון',
     goalChecking: 'בודק את המטרה',
     goalPaused: 'המטרה מושהית',
+    goalHeld: 'הבדיקה ממתינה',
     goalMet: 'המטרה הושגה',
     goalNotMet: 'המטרה לא הושגה',
     carryingOn: 'ממשיך',
@@ -315,7 +318,10 @@ let goalNow: GoalView | null = null
 let goalTries = 0
 
 const isGoalOn = (g: GoalView | null): g is GoalView =>
-  !!g && !g.isHidden && (g.stage === 'working' || g.stage === 'checking' || g.stage === 'paused')
+  !!g && !g.isHidden && (g.stage === 'working' || g.stage === 'checking' || g.stage === 'held' || g.stage === 'paused')
+
+/** The bar's title for a goal: "Goal: <the goal>". */
+const goalTitleFor = (g: GoalView): string => `${tr().goal}: ${oneLine(g.condition)}`
 
 async function readGoal($: EngineInterface): Promise<GoalView | null> {
   try {
@@ -645,6 +651,7 @@ const label = (f: Flow): string => {
   if (isGoalOn(g)) {
     if (g.stage === 'checking') return `${s.goalChecking} · ${triesOf(g)}`
     if (g.stage === 'paused') return `${s.goalPaused} · ${triesOf(g)}`
+    if (g.stage === 'held') return `${s.goalHeld} · ${triesOf(g)}`
     if (f.isRow) return `${s.goalTry} ${triesOf(g)}`
     return `${s.goalTry} ${triesOf(g)} · ${plainLabel(f)}`
   }
@@ -2393,7 +2400,10 @@ export const register: Register = (on, options) => {
       const f = await read($, flow)
       // A list that was Done and is kept for this turn, as for a finished background job: the chat works on it again.
       if (f?.isFinished && !f.isRow) await applySteps($, await read($, plan))
-      else if (!f || (f.isRow && f.isFinished)) await showRow($, tr().carryingOn)
+      else if (!f || (f.isRow && f.isFinished)) {
+        const g = await readGoal($)
+        await showRow($, isGoalOn(g) ? goalTitleFor(g) : tr().carryingOn)
+      }
     }
     return next(e)
   })
@@ -2516,8 +2526,12 @@ export const register: Register = (on, options) => {
       isTurnOn = false
       await workClock($, true)
       // The main chat's answer is done: a list with every step ticked is Done now, and so is a turn that sent no list.
+      // Not while a goal's check waits for background work: then the goal goes on once that work has ended.
       const f = await read($, flow)
-      if (f?.isFinishing) await applySteps($, await read($, plan))
+      const isHeld = (await readGoal($))?.stage === 'held'
+      if (isHeld) {
+        // The bar stays as it is and says "Check waits".
+      } else if (f?.isFinishing) await applySteps($, await read($, plan))
       else if (f?.isRow && !f.isFinished) await finishRow($, f)
       // Nothing is going on now.
       if (leFluff) me.activity = ''

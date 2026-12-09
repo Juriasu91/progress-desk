@@ -112,7 +112,8 @@ export type GoalView = {
   condition: string
   tries: number
   limit: number | null
-  stage: 'working' | 'checking' | 'paused' | 'met' | 'failed' | 'cleared'
+  /** 'held': Claude's turn ended while background work ran, so Claude Code holds the check back until it ended. */
+  stage: 'working' | 'checking' | 'held' | 'paused' | 'met' | 'failed' | 'cleared'
   isHidden?: boolean
 }
 
