@@ -266,6 +266,31 @@ const NUDGE_AFTER = 2
 const NUDGE =
   'Progress bar: no to-do list has reached it for this task. If this task has 2 or more steps, call mcp__progress-desk__plan with every step in order, and again as each one finishes.'
 
+// A goal with a number of tries ("stop after 30 tries"): Claude often does many tries in one go, and Claude Code itself
+// only counts how often Claude stopped. So Claude gives the try with its list, and is asked for it when it did not.
+const askTry = (g: GoalView): string => `Goal of ${g.limit} tries: send try with the list, the number of the try you are on now, and send the list again when each new try starts.`
+/** Tool calls of the main chat without a new try before Claude is asked again. */
+const TRY_AFTER = 30
+let tryCalls = 0
+let triesSeen = 0
+const lateTry = (g: GoalView): string =>
+  `Progress bar: this goal of ${g.limit} tries still shows try ${g.tries}. If you are on a later one, call ${OWN_TOOL} with the same steps and try set to it.`
+
+/** Whether Claude is asked now for the try it is on: a goal with a number of tries runs, and its try stood still for long. */
+const isTryLate = (): boolean => {
+  const g = goalNow
+  if (!isGoalOn(g) || !g.limit || g.tries !== triesSeen) {
+    triesSeen = isGoalOn(g) ? g.tries : 0
+    tryCalls = 0
+    return false
+  }
+  if (g.tries >= g.limit || ++tryCalls < TRY_AFTER) return false
+  tryCalls = 0
+  return true
+}
+
+const triesIn = (v: unknown): number | undefined => (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 999 ? v : undefined)
+
 let turnCalls = 0
 let isListSeen = false
 let isNudged = false
@@ -537,12 +562,17 @@ async function workClock($: EngineInterface, isTurnEnd = false): Promise<void> {
 
 let holdTimer: { cancel: () => void } | null = null
 
-async function applySteps($: EngineInterface, steps: PlanStep[]): Promise<void> {
+async function applySteps($: EngineInterface, steps: PlanStep[], tries: { now?: number; of?: number } = {}): Promise<void> {
   const before = await read($, flow)
   const at = await $.clock.now()
   await update($, plan, () => steps)
   const counted = toFlow(steps)
-  const shown = counted && timeSteps(before, counted, workedAt(at))
+  const timed = counted && timeSteps(before, counted, workedAt(at))
+  // The try stays from the list before when this one does not name it.
+  const tryNow = tries.now ?? before?.tryNow
+  const tryOf = tries.of ?? before?.tryOf
+  const tryAt = tries.now ? at : before?.tryAt
+  const shown = timed && (tryNow ? { ...timed, tryNow, ...(tryOf ? { tryOf } : {}), ...(tryAt ? { tryAt } : {}) } : timed)
   await update($, flow, () => shown)
   await update($, now, () => at)
   holdTimer?.cancel()
@@ -655,6 +685,8 @@ const label = (f: Flow): string => {
     if (f.isRow) return `${s.goalTry} ${triesOf(g)}`
     return `${s.goalTry} ${triesOf(g)} · ${plainLabel(f)}`
   }
+  // Without goal-loop's count, as in a chat of a Team account, where Claude Code lets no mod see its checks: the try from the list.
+  if (f.tryNow && !f.isFinishing) return `${s.goalTry} ${f.tryOf ? `${f.tryNow}/${f.tryOf}` : f.tryNow} · ${plainLabel(f)}`
   return plainLabel(f)
 }
 
@@ -2204,7 +2236,8 @@ export const register: Register = (on, options) => {
       description:
         'Draw your to-do list as the progress bar above the prompt. A new message from the user clears the bar, so when a message starts ' +
         'work of 2 or more steps, call this first, before your other tool calls, with every step in order, each pending, in_progress or completed. ' +
-        'Call it again whenever a step finishes, with the same steps unless the plan really changed, and mark the last step completed before your final answer.',
+        'Call it again whenever a step finishes, with the same steps unless the plan really changed, and mark the last step completed before your final answer. ' +
+        'While a goal with a number of tries runs, also send try, and call it again when each new try starts.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2220,6 +2253,8 @@ export const register: Register = (on, options) => {
               required: ['text', 'status'],
             },
           },
+          try: { type: 'integer', minimum: 1, description: 'Only for work in counted tries, such as a goal that says "stop after 30 tries": the number of the try you are on now.' },
+          tries: { type: 'integer', minimum: 1, description: 'With try: how many tries there are in all, when that is set.' },
         },
         required: ['steps'],
       },
@@ -2316,8 +2351,11 @@ export const register: Register = (on, options) => {
       const prev = await read($, plan)
       const steps = nextSteps(tool, prev, args, undefined)
       if (!steps) return { result: 'Not drawn: send steps as a list of { text, status }.' } as never
-      await applySteps($, steps)
-      const drawn = `Drawn: ${steps.filter(step => step.status === 'completed').length} of ${steps.length} steps done.`
+      const tryNow = triesIn(args.try)
+      await applySteps($, steps, { now: tryNow, of: triesIn(args.tries) })
+      const g = await readGoal($)
+      const asked = !tryNow && isGoalOn(g) && g.limit ? ` ${askTry(g)}` : ''
+      const drawn = `Drawn: ${steps.filter(step => step.status === 'completed').length} of ${steps.length} steps done.${asked}`
       return { result: isReplan(before, prev, steps) ? `${drawn} ${REPLAN.replace('Progress bar: t', 'T')}` : drawn } as never
     }
     if (!LIST_TOOLS.has(tool)) {
@@ -2331,6 +2369,10 @@ export const register: Register = (on, options) => {
         if ((await trackMonitor($, args, passed)) && options.autoOpen !== 'never') await autoOpen($, 'any-agent').catch(() => undefined)
       } else if (tool === 'TaskStop') await stopCommands($, args, passed)
       turnCalls++
+      if (!inDesktop && !hasDesktopList && passed && typeof passed === 'object' && !('deny' in passed) && isTryLate() && goalNow) {
+        const noted = (passed as { context?: readonly string[] }).context ?? []
+        return { ...passed, context: [...noted, lateTry(goalNow)] } as never
+      }
       if (isListSeen || isNudged || inDesktop || hasDesktopList || turnCalls < NUDGE_AFTER || !passed || typeof passed !== 'object' || 'deny' in passed) return passed
       isNudged = true
       const had = (passed as { context?: readonly string[] }).context ?? []

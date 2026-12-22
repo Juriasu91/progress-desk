@@ -36,6 +36,11 @@ export type Flow = {
   fill?: number
   /** The bar of a turn while the chat has sent no list: the first words of its message, or Carrying on. */
   isRow?: boolean
+  /** The try Claude gave with its list, and how many there are in all, for work in counted tries. */
+  tryNow?: number
+  tryOf?: number
+  /** When it gave the try (ms); goal-loop reads it. */
+  tryAt?: number
   tasks: PlannedTask[]
 }
 

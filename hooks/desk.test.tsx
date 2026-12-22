@@ -2449,3 +2449,49 @@ test('a turn that carries a finished goal row on names the goal, not Carrying on
   expect(shown).toContain('Goal: the docs are up to date')
   expect(shown).not.toContain('Carrying on')
 })
+
+// Many tries in one go (2026-12-22): Claude Code counts only the stops, so Claude gives the try with its list.
+const planned = async ($: Engine, more: Record<string, unknown> = {}) =>
+  String(((await $.tool.call({ tool: 'mcp__progress-desk__plan', steps: open, ...more } as never)) as { result?: unknown }).result)
+
+test('a list without the try is asked for it while a goal with a number of tries runs', async ($, on) => {
+  const held = goalLoop(on)
+  await session($, on)
+  expect(await planned($)).not.toContain('send try')
+  await goal($, 'make it nice, stop after 30 tries')
+  held.run = { condition: 'make it nice', tries: 1, limit: 30, stage: 'working' }
+  expect(await planned($)).toContain('Goal of 30 tries: send try with the list')
+  expect(await planned($, { try: 2 })).not.toContain('send try')
+  held.run = { condition: 'make it nice', tries: 1, limit: null, stage: 'working' }
+  expect(await planned($)).not.toContain('send try')
+})
+
+test('a try that stands still for 30 tool calls is asked for once, and again only 30 calls later', async ($, on) => {
+  const held = goalLoop(on)
+  const clock = await session($, on)
+  await goal($, 'make it nice, stop after 30 tries')
+  held.run = { condition: 'make it nice', tries: 4, limit: 30, stage: 'working' }
+  await planned($, { try: 4 })
+  await clock.advance(1000)
+  const call = async () => (((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)) as { context?: string[] }).context ?? []).join(' ')
+  const asked: number[] = []
+  for (let i = 1; i <= 62; i++) if ((await call()).includes('still shows try 4')) asked.push(i)
+  expect(asked).toEqual([31, 61])
+  // A new try starts the count over, and the last try is not asked about.
+  held.run = { condition: 'make it nice', tries: 30, limit: 30, stage: 'working' }
+  await clock.advance(1000)
+  for (let i = 0; i < 35; i++) expect(await call()).not.toContain('still shows')
+})
+
+test('without goal-loop the bar shows the try the list gives, keeps it, and drops it with the next message', async ($, on) => {
+  await session($, on)
+  await planned($, { try: 12, tries: 30 })
+  expect(await bar($)).toContain('Try 12/30 · Tasks 1/2')
+  await planned($)
+  expect(await bar($)).toContain('Try 12/30 · Tasks 1/2')
+  await planned($, { try: 13 })
+  expect(await bar($)).toContain('Try 13/30')
+  await message($, 'something else', { kind: 'composer' })
+  await planned($)
+  expect(await bar($)).not.toContain('Try')
+})
