@@ -1542,7 +1542,7 @@ test('in Hebrew the card is mirrored and its words are in Hebrew', { options: { 
 // --- Shell commands in the background -------------------------------------------------------------------------
 
 // Claude Code's answer to a shell call it moved to the background, and the file it writes the output to.
-const taskDir = 'C:\\Users\\juliu\\AppData\\Local\\Temp\\claude\\proj\\sess\\tasks\\'
+const taskDir = 'C:\\Users\\me\\AppData\\Local\\Temp\\claude\\proj\\sess\\tasks\\'
 const backgroundAnswer = (id: string) => ({
   result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: id },
   text: `Command running in background with ID: ${id}. Output is being written to: ${taskDir}${id}.output. You will be notified when it completes — do not poll that file or sleep while waiting.`,
